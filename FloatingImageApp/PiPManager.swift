@@ -37,7 +37,9 @@ final class PiPManager: NSObject {
     /// Fired when item readyToPlay so UI can remove covering preview.
     var onItemReady: (() -> Void)?
 
-    private let player = AVPlayer()
+    let player = AVPlayer()
+    private(set) var isPiPActive = false
+    private weak var presentedPlayerViewController: AVPlayerViewController?
     private var pipController: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -57,7 +59,7 @@ final class PiPManager: NSObject {
 
     private let writerQueue = DispatchQueue(label: "dev.floatingimage.videowriter", qos: .userInitiated)
 
-    var isActive: Bool { pipController?.isPictureInPictureActive ?? false }
+    var isActive: Bool { isPiPActive || (pipController?.isPictureInPictureActive ?? false) }
 
     override init() {
         super.init()
@@ -141,7 +143,48 @@ final class PiPManager: NSObject {
         pendingStart = false
         stopRetryTimer()
         pipController?.stopPictureInPicture()
+        presentedPlayerViewController?.dismiss(animated: true)
+        presentedPlayerViewController = nil
+        restorePreviewPlayer()
         playNow()
+    }
+
+    /// v10: system player route. Custom AVPictureInPictureController
+    /// stayed isPictureInPicturePossible == false on device despite
+    /// perfect diagnostics, so present AVPlayerViewController (which
+    /// owns its PiP controller) with the same player. User taps the
+    /// PiP button in the player controls or swipes home (auto PiP
+    /// from inline, iOS 15).
+    func makePlayerViewController() -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.delegate = self
+        controller.allowsPictureInPicturePlayback = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.showsPlaybackControls = true
+        controller.videoGravity = .resizeAspect
+        presentedPlayerViewController = controller
+        // Detach preview layer so the player drives only the system
+        // player's layer while presented / in PiP.
+        playerView.playerLayer.player = nil
+        return controller
+    }
+
+    func resumePlayback() { playNow() }
+
+    /// Called when main UI reappears; if system player was dismissed
+    /// without PiP, reattach player to preview layer.
+    func notePlayerDismissed() {
+        guard !isPiPActive else { return }
+        presentedPlayerViewController = nil
+        restorePreviewPlayer()
+        playNow()
+    }
+
+    private func restorePreviewPlayer() {
+        if playerView.playerLayer.player == nil {
+            playerView.playerLayer.player = player
+        }
     }
 
     private func playNow() {
@@ -262,7 +305,7 @@ final class PiPManager: NSObject {
         }
         let layerFrame = playerView.playerLayer.frame
         let videoSize = item?.presentationSize ?? .zero
-        var details = "v9 可打开=\(possible ? "是" : "否")，支持=\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")，层=\(Int(layerFrame.width))x\(Int(layerFrame.height))，视频=\(Int(videoSize.width))x\(Int(videoSize.height))，窗口=\(playerView.window == nil ? "无" : "有")，隐藏=\(playerView.isHidden || playerView.playerLayer.isHidden ? "是" : "否")，透明度=\(playerView.alpha)/\(playerView.playerLayer.opacity)，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)，状态=\(timeControl)，等待原因=\(reason)，时长=\(seconds(item?.duration))秒，当前=\(seconds(item?.currentTime()))秒，可持续播放=\(item?.isPlaybackLikelyToKeepUp == true ? "是" : "否")，缓冲空=\(item?.isPlaybackBufferEmpty == true ? "是" : "否")"
+        var details = "v10 可打开=\(possible ? "是" : "否")，支持=\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")，层=\(Int(layerFrame.width))x\(Int(layerFrame.height))，视频=\(Int(videoSize.width))x\(Int(videoSize.height))，窗口=\(playerView.window == nil ? "无" : "有")，隐藏=\(playerView.isHidden || playerView.playerLayer.isHidden ? "是" : "否")，透明度=\(playerView.alpha)/\(playerView.playerLayer.opacity)，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)，状态=\(timeControl)，等待原因=\(reason)，时长=\(seconds(item?.duration))秒，当前=\(seconds(item?.currentTime()))秒，可持续播放=\(item?.isPlaybackLikelyToKeepUp == true ? "是" : "否")，缓冲空=\(item?.isPlaybackBufferEmpty == true ? "是" : "否")"
         if let error = player.error {
             details += "，播放器错误：\(error.localizedDescription)"
         }
@@ -513,6 +556,56 @@ extension PiPManager: AVPictureInPictureControllerDelegate {
 
     func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+            completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(true)
+    }
+}
+
+// MARK: - AVPlayerViewControllerDelegate (v10 system player PiP)
+
+extension PiPManager: AVPlayerViewControllerDelegate {
+    func playerViewControllerWillStartPictureInPicture(
+        _ playerViewController: AVPlayerViewController
+    ) {
+        isPiPActive = true
+        onStateChange?(true, "悬浮窗已打开，去快手开直播吧")
+    }
+
+    func playerViewControllerDidStartPictureInPicture(
+        _ playerViewController: AVPlayerViewController
+    ) {
+        isPiPActive = true
+        onStateChange?(true, "悬浮窗已打开，去快手开直播吧")
+    }
+
+    func playerViewController(
+        _ playerViewController: AVPlayerViewController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        isPiPActive = false
+        onStateChange?(false, "悬浮窗打开失败：\(error.localizedDescription)，再点一次开始试试")
+    }
+
+    func playerViewControllerWillStopPictureInPicture(
+        _ playerViewController: AVPlayerViewController
+    ) {
+        // Keep isPiPActive until didStop so UI state stays consistent.
+    }
+
+    func playerViewControllerDidStopPictureInPicture(
+        _ playerViewController: AVPlayerViewController
+    ) {
+        isPiPActive = false
+        presentedPlayerViewController = nil
+        restorePreviewPlayer()
+        onStateChange?(false, "悬浮窗已关闭")
+        playNow()
+    }
+
+    func playerViewController(
+        _ playerViewController: AVPlayerViewController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
             completionHandler: @escaping (Bool) -> Void
     ) {

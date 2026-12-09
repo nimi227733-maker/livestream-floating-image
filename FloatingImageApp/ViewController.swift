@@ -29,7 +29,7 @@ final class ViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "直播悬浮图 v9"
+        title = "直播悬浮图 v10"
         view.backgroundColor = .systemBackground
         buildUI()
         pipManager.onStateChange = { [weak self] isActive, message in
@@ -65,6 +65,7 @@ final class ViewController: UIViewController {
         // playerView is in the window now — safe to create the PiP
         // controller against its layer.
         pipManager.attachToWindow()
+        pipManager.notePlayerDismissed()
     }
 
     // MARK: - UI construction
@@ -74,7 +75,7 @@ final class ViewController: UIViewController {
         // AVPlayerLayer is always fully visible and never clipped
         // by scrolling (PiP requires a visible layer).
         let titleLabel = UILabel()
-        titleLabel.text = "直播悬浮图 v9"
+        titleLabel.text = "直播悬浮图 v10"
         titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(titleLabel)
@@ -179,7 +180,7 @@ final class ViewController: UIViewController {
 
         let helpLabel = UILabel()
         helpLabel.text = """
-        用法：选好图片 → 点「开始悬浮窗」→ 切到快手开直播，图片会悬浮在上面，可以用手指拖到任意位置，双指捏合可以放大缩小。
+        用法：选好图片 → 点「开始悬浮窗」→ 在播放器里点画中画按钮（或上滑回桌面）→ 切到快手开直播，图片会悬浮在上面，可以用手指拖到任意位置，双指捏合可以放大缩小。
         注意：悬浮窗本身不能变透明，上面调的是图片的不透明度；点一下悬浮窗可能会出现系统按钮，这是苹果画中画自带的。
         """
         helpLabel.font = .systemFont(ofSize: 14)
@@ -241,8 +242,13 @@ final class ViewController: UIViewController {
         if pipManager.isActive {
             pipManager.stop()
         } else {
-            statusLabel.text = "正在打开悬浮窗…"
-            pipManager.start()
+            // v10: present the system player; user taps its PiP
+            // button (top corner) or swipes home for auto PiP.
+            statusLabel.text = "点播放器上的画中画按钮，或上滑回桌面，悬浮窗就会打开"
+            let playerVC = pipManager.makePlayerViewController()
+            present(playerVC, animated: true) { [weak self] in
+                self?.pipManager.resumePlayback()
+            }
         }
     }
 
