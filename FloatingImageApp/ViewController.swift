@@ -13,6 +13,9 @@ final class ViewController: UIViewController {
     // Preview is the AVPlayerLayer itself (the image rendered as a
     // looping video), which is also the PiP source.
     private let previewContainer = UIView()
+    /// Still-image preview shown until the video layer displays frames,
+    /// then faded out so the AVPlayerLayer is fully visible for PiP.
+    private let previewImageView = UIImageView()
 
     // Segmented-control choices, kept in sync with the titles below.
     private let aspectChoices: [CGFloat?] = [nil, 16.0 / 9.0, 4.0 / 3.0, 1.0, 9.0 / 16.0]
@@ -34,6 +37,12 @@ final class ViewController: UIViewController {
             self?.startStopButton.setTitle(
                 isActive ? "关闭悬浮窗" : "开始悬浮窗", for: .normal
             )
+        }
+        pipManager.onPreviewReady = { [weak self] ready in
+            guard let self else { return }
+            UIView.animate(withDuration: 0.25) {
+                self.previewImageView.alpha = ready ? 0 : 1
+            }
         }
         pickedImage = ImageRenderer.placeholder()
         refreshRenderedImage()
@@ -81,6 +90,16 @@ final class ViewController: UIViewController {
             pipView.leadingAnchor.constraint(equalTo: preview.leadingAnchor),
             pipView.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
             pipView.bottomAnchor.constraint(equalTo: preview.bottomAnchor)
+        ])
+        previewImageView.contentMode = .scaleAspectFit
+        previewImageView.backgroundColor = .black
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        preview.addSubview(previewImageView)
+        NSLayoutConstraint.activate([
+            previewImageView.topAnchor.constraint(equalTo: preview.topAnchor),
+            previewImageView.leadingAnchor.constraint(equalTo: preview.leadingAnchor),
+            previewImageView.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
+            previewImageView.bottomAnchor.constraint(equalTo: preview.bottomAnchor)
         ])
 
         let pickButton = makeButton(title: "选择图片", filled: false)
@@ -203,6 +222,8 @@ final class ViewController: UIViewController {
         )
         previewAspectConstraint?.isActive = true
 
+        previewImageView.image = rendered
+        previewImageView.alpha = 1
         pipManager.update(image: rendered)
     }
 }
