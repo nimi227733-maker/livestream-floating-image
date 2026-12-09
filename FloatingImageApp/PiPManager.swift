@@ -13,6 +13,10 @@ final class PlayerLayerView: UIView {
         playerLayer.backgroundColor = UIColor.black.cgColor
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
+    }
 }
 
 /// v4: AVPlayerLayer PiP, but with a much simpler writer.
@@ -29,6 +33,8 @@ final class PiPManager: NSObject {
     var onStateChange: ((_ isActive: Bool, _ message: String) -> Void)?
     /// true when the video preview is actually displaying frames.
     var onPreviewReady: ((Bool) -> Void)?
+    /// Fired when item readyToPlay so UI can remove covering preview.
+    var onItemReady: (() -> Void)?
 
     private let player = AVPlayer()
     private var pipController: AVPictureInPictureController?
@@ -52,7 +58,10 @@ final class PiPManager: NSObject {
 
     override init() {
         super.init()
+        activateAudioSession()
+        player.isMuted = false
         player.volume = 0
+        player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .none
         playerView.playerLayer.player = player
         setupController()
@@ -88,8 +97,7 @@ final class PiPManager: NSObject {
             onStateChange?(false, "请先选择图片"); return
         }
         if isActive { return }
-        activateAudioSession()
-        player.play()
+        playNow()
         pendingStart = true
         startDeadline = Date().addingTimeInterval(10)
         attemptStart()
@@ -100,7 +108,18 @@ final class PiPManager: NSObject {
         pendingStart = false
         stopRetryTimer()
         pipController?.stopPictureInPicture()
-        player.play()
+        playNow()
+    }
+
+    private func playNow() {
+        activateAudioSession()
+        player.isMuted = false
+        player.volume = 0
+        if player.currentItem?.status == .readyToPlay {
+            player.playImmediately(atRate: 1.0)
+        } else {
+            player.play()
+        }
     }
 
     private func setupController() {
@@ -128,7 +147,7 @@ final class PiPManager: NSObject {
         if pipController.isPictureInPictureActive {
             pendingStart = false; stopRetryTimer(); return
         }
-        if player.rate == 0 { activateAudioSession(); player.play() }
+        if player.rate == 0 { playNow() }
         if pipController.isPictureInPicturePossible {
             pipController.startPictureInPicture()
         }
@@ -163,7 +182,7 @@ final class PiPManager: NSObject {
         case .unknown, .none: itemState = "视频未就绪"
         @unknown default: itemState = "视频未知"
         }
-        var message = "悬浮窗没打开（可打开=\(possible ? "是" : "否")，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放=\(player.rate > 0 ? "是" : "否")）"
+        var message = "悬浮窗没打开（可打开=\(possible ? "是" : "否")，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)）"
         if let error = player.currentItem?.error ?? lastWriterError.map({ NSError(domain: "writer", code: 0, userInfo: [NSLocalizedDescriptionKey: $0]) }) {
             message += "，错误：\(error.localizedDescription)"
         }
@@ -204,7 +223,8 @@ final class PiPManager: NSObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if item.status == .readyToPlay {
-                    self.player.play()
+                    self.onItemReady?()
+                    self.playNow()
                     if !self.pendingStart && !self.isActive {
                         self.onStateChange?(false, "画面已就绪，点「开始悬浮窗」")
                     }
@@ -218,11 +238,14 @@ final class PiPManager: NSObject {
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
-            self?.player.seek(to: .zero)
-            self?.player.play()
+            guard let self else { return }
+            self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                self.playNow()
+            }
         }
+        item.preferredForwardBufferDuration = 1
         player.replaceCurrentItem(with: item)
-        player.play()
+        playNow()
         if let oldURL, oldURL != url {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 try? FileManager.default.removeItem(at: oldURL)
@@ -392,7 +415,7 @@ extension PiPManager: AVPictureInPictureControllerDelegate {
         pendingStart = false
         stopRetryTimer()
         onStateChange?(false, "悬浮窗已关闭")
-        player.play()
+        playNow()
     }
 
     func pictureInPictureController(

@@ -38,10 +38,14 @@ final class ViewController: UIViewController {
                 isActive ? "关闭悬浮窗" : "开始悬浮窗", for: .normal
             )
         }
+        pipManager.onItemReady = { [weak self] in
+            guard let self else { return }
+            UIView.animate(withDuration: 0.25) { self.previewImageView.alpha = 0 }
+        }
         pipManager.onPreviewReady = { [weak self] ready in
             guard let self else { return }
             UIView.animate(withDuration: 0.25) {
-                self.previewImageView.alpha = ready ? 0 : 1
+                if ready { self.previewImageView.alpha = 0 }
             }
         }
         pickedImage = ImageRenderer.placeholder()
