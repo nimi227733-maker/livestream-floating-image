@@ -64,6 +64,13 @@ final class ViewController: UIViewController {
         pipManager.loadBundledDefaultVideo()
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // playerView is in the window now — safe to create the PiP
+        // controller against its layer.
+        pipManager.attachToWindow()
+    }
+
     // MARK: - UI construction
 
     private func buildUI() {

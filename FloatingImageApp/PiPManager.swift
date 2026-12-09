@@ -49,6 +49,7 @@ final class PiPManager: NSObject {
     private var generation = 0
     private var debounceWorkItem: DispatchWorkItem?
     private var pendingStart = false
+    private var didRecreateDuringPendingStart = false
     private var startDeadline: Date?
     private var retryTimer: DispatchSourceTimer?
     private var lastWriterError: String?
@@ -65,7 +66,12 @@ final class PiPManager: NSObject {
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .none
         playerView.playerLayer.player = player
-        setupController()
+        // Do NOT create the PiP controller here: playerView is not in a
+        // window yet, and a controller created against a detached
+        // player layer can stay isPictureInPicturePossible == false
+        // forever (v6 device diagnostic: video playing, frame shown,
+        // but PiP never possible). ViewController calls
+        // attachToWindow() from viewDidAppear instead.
         readyObservation = playerView.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             DispatchQueue.main.async {
                 self?.onPreviewReady?(layer.isReadyForDisplay)
@@ -104,6 +110,17 @@ final class PiPManager: NSObject {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             onStateChange?(false, "这台手机不支持画中画悬浮窗"); return
         }
+        // Layer is in the window by the time the user can tap. If a
+        // controller exists but PiP is still impossible, it was likely
+        // created against a detached layer — tear it down and recreate
+        // fresh against the now-attached layer.
+        if playerView.window != nil {
+            if pipController == nil {
+                setupControllerIfNeeded()
+            } else if !isActive, pipController?.isPictureInPicturePossible == false {
+                setupControllerIfNeeded(forceRecreate: true)
+            }
+        }
         guard pipController != nil else {
             onStateChange?(false, "悬浮窗初始化失败，请重开 App 再试"); return
         }
@@ -113,6 +130,7 @@ final class PiPManager: NSObject {
         if isActive { return }
         playNow()
         pendingStart = true
+        didRecreateDuringPendingStart = false
         startDeadline = Date().addingTimeInterval(10)
         attemptStart()
         startRetryTimer()
@@ -136,9 +154,28 @@ final class PiPManager: NSObject {
         }
     }
 
-    private func setupController() {
+    /// Call once playerView is in the window hierarchy (e.g. from
+    /// ViewController.viewDidAppear). Creating the controller before
+    /// that can leave isPictureInPicturePossible permanently false.
+    func attachToWindow() {
+        setupControllerIfNeeded()
+        playNow()
+        attemptStart()
+    }
+
+    private func setupControllerIfNeeded(forceRecreate: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported(),
-              let controller = AVPictureInPictureController(playerLayer: playerView.playerLayer)
+              playerView.window != nil
+        else { return }
+        if pipController != nil, !forceRecreate { return }
+        if isActive { return }
+        // Tear down any stale controller and its KVO before recreating,
+        // so observations never duplicate.
+        possibleObservation?.invalidate()
+        possibleObservation = nil
+        pipController?.delegate = nil
+        pipController = nil
+        guard let controller = AVPictureInPictureController(playerLayer: playerView.playerLayer)
         else { return }
         controller.delegate = self
         controller.requiresLinearPlayback = true
@@ -178,6 +215,16 @@ final class PiPManager: NSObject {
                 self.stopRetryTimer()
                 self.onStateChange?(false, self.diagnosticMessage())
                 return
+            }
+            // One mid-retry recreation in case the controller created
+            // on appear still never becomes possible.
+            if !self.didRecreateDuringPendingStart,
+               self.playerView.window != nil,
+               self.pipController?.isPictureInPicturePossible == false,
+               let deadline = self.startDeadline,
+               Date() > deadline.addingTimeInterval(-8) {
+                self.didRecreateDuringPendingStart = true
+                self.setupControllerIfNeeded(forceRecreate: true)
             }
             self.attemptStart()
             if self.pendingStart {
