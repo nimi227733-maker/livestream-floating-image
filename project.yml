@@ -29,7 +29,7 @@ targets:
       path: FloatingImageApp/Info.plist
       properties:
         CFBundleDisplayName: 直播悬浮图
-        CFBundleShortVersionString: "0.8.0"
+        CFBundleShortVersionString: "0.9.0"
         CFBundleVersion: "8"
     dependencies:
       - sdk: AVFoundation.framework

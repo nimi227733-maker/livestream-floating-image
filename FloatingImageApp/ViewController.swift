@@ -29,7 +29,7 @@ final class ViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "直播悬浮图"
+        title = "直播悬浮图 v9"
         view.backgroundColor = .systemBackground
         buildUI()
         pipManager.onStateChange = { [weak self] isActive, message in
@@ -55,12 +55,6 @@ final class ViewController: UIViewController {
         pickedImage = UIImage(named: "banner") ?? ImageRenderer.placeholder()
         if let pickedImage {
             previewImageView.image = pickedImage
-            // Player layer frame must not be wider than 16:9 or PiP
-            // never becomes possible; banner itself is 2.86:1.
-            previewAspectConstraint = previewContainer.heightAnchor.constraint(
-                equalTo: previewContainer.widthAnchor, multiplier: 9.0 / 16.0
-            )
-            previewAspectConstraint?.isActive = true
         }
         statusLabel.text = "正在加载内置画面…"
         pipManager.loadBundledDefaultVideo()
@@ -80,7 +74,7 @@ final class ViewController: UIViewController {
         // AVPlayerLayer is always fully visible and never clipped
         // by scrolling (PiP requires a visible layer).
         let titleLabel = UILabel()
-        titleLabel.text = "直播悬浮图"
+        titleLabel.text = "直播悬浮图 v9"
         titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(titleLabel)
@@ -93,6 +87,17 @@ final class ViewController: UIViewController {
             previewContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20)
         ])
+        // v9: 16:9 height set unconditionally here (not in viewDidLoad
+        // after the fact) at required priority. Player layer wider
+        // than 16:9 keeps PiP impossible; banner itself is 2.86:1.
+        let aspect = previewContainer.heightAnchor.constraint(
+            equalTo: previewContainer.widthAnchor, multiplier: 9.0 / 16.0
+        )
+        aspect.priority = .required
+        aspect.isActive = true
+        previewAspectConstraint = aspect
+        previewContainer.setContentHuggingPriority(.defaultLow, for: .vertical)
+        previewContainer.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         let scrollView = UIScrollView()
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -120,6 +125,10 @@ final class ViewController: UIViewController {
         preview.backgroundColor = .black
         let pipView = pipManager.playerView
         pipView.translatesAutoresizingMaskIntoConstraints = false
+        pipView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        pipView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        pipView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pipView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         preview.addSubview(pipView)
         NSLayoutConstraint.activate([
             pipView.topAnchor.constraint(equalTo: preview.topAnchor),
@@ -130,6 +139,11 @@ final class ViewController: UIViewController {
         previewImageView.contentMode = .scaleAspectFit
         previewImageView.backgroundColor = .black
         previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        // Banner intrinsic size (1600x560) must not drive container height.
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         preview.addSubview(previewImageView)
         NSLayoutConstraint.activate([
             previewImageView.topAnchor.constraint(equalTo: preview.topAnchor),

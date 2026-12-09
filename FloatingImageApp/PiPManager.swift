@@ -13,10 +13,11 @@ final class PlayerLayerView: UIView {
         playerLayer.backgroundColor = UIColor.black.cgColor
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        playerLayer.frame = bounds
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
     }
+    // No layoutSubviews layer-frame setting: this is the view's
+    // backing layer, UIKit manages its frame from the view frame.
 }
 
 /// v4: AVPlayerLayer PiP, but with a much simpler writer.
@@ -259,7 +260,9 @@ final class PiPManager: NSObject {
             guard let time, time.isNumeric else { return "未知" }
             return String(format: "%.1f", CMTimeGetSeconds(time))
         }
-        var details = "可打开=\(possible ? "是" : "否")，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)，状态=\(timeControl)，等待原因=\(reason)，时长=\(seconds(item?.duration))秒，当前=\(seconds(item?.currentTime()))秒，可持续播放=\(item?.isPlaybackLikelyToKeepUp == true ? "是" : "否")，缓冲空=\(item?.isPlaybackBufferEmpty == true ? "是" : "否")"
+        let layerFrame = playerView.playerLayer.frame
+        let videoSize = item?.presentationSize ?? .zero
+        var details = "v9 可打开=\(possible ? "是" : "否")，支持=\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")，层=\(Int(layerFrame.width))x\(Int(layerFrame.height))，视频=\(Int(videoSize.width))x\(Int(videoSize.height))，窗口=\(playerView.window == nil ? "无" : "有")，隐藏=\(playerView.isHidden || playerView.playerLayer.isHidden ? "是" : "否")，透明度=\(playerView.alpha)/\(playerView.playerLayer.opacity)，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)，状态=\(timeControl)，等待原因=\(reason)，时长=\(seconds(item?.duration))秒，当前=\(seconds(item?.currentTime()))秒，可持续播放=\(item?.isPlaybackLikelyToKeepUp == true ? "是" : "否")，缓冲空=\(item?.isPlaybackBufferEmpty == true ? "是" : "否")"
         if let error = player.error {
             details += "，播放器错误：\(error.localizedDescription)"
         }
