@@ -62,7 +62,7 @@ final class PiPManager: NSObject {
         super.init()
         activateAudioSession()
         player.isMuted = false
-        player.volume = 0
+        player.volume = 0.01
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .none
         playerView.playerLayer.player = player
@@ -146,7 +146,7 @@ final class PiPManager: NSObject {
     private func playNow() {
         activateAudioSession()
         player.isMuted = false
-        player.volume = 0
+        player.volume = 0.01
         if player.currentItem?.status == .readyToPlay {
             player.playImmediately(atRate: 1.0)
         } else {
@@ -178,8 +178,8 @@ final class PiPManager: NSObject {
         guard let controller = AVPictureInPictureController(playerLayer: playerView.playerLayer)
         else { return }
         controller.delegate = self
-        controller.requiresLinearPlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = false
+        controller.requiresLinearPlayback = false
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
         pipController = controller
         possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, change in
             guard change.newValue == true else { return }
@@ -189,7 +189,7 @@ final class PiPManager: NSObject {
 
     private func activateAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
     }
 
@@ -354,17 +354,11 @@ final class PiPManager: NSObject {
         guard let cgImage = image.cgImage else {
             return .failure(WriterError.message("图片无法读取"))
         }
-        let maxDimension = 1280
-        var width = cgImage.width
-        var height = cgImage.height
-        let longest = max(width, height)
-        if longest > maxDimension {
-            let scale = Double(maxDimension) / Double(longest)
-            width = Int((Double(width) * scale).rounded())
-            height = Int((Double(height) * scale).rounded())
-        }
-        width = max(2, width - width % 2)
-        height = max(2, height - height % 2)
+        // Fixed 16:9 canvas: PiP stays impossible when the player
+        // layer / video aspect ratio is wider than 16:9 (banner is
+        // 1600x560 = 2.86:1), so letterbox the image into 1280x720.
+        let width = 1280
+        let height = 720
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("floating-\(UUID().uuidString).mp4")
@@ -471,9 +465,18 @@ final class PiPManager: NSObject {
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                 | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return false }
+        context.setFillColor(UIColor.black.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let scale = min(CGFloat(width) / CGFloat(cgImage.width),
+                        CGFloat(height) / CGFloat(cgImage.height))
+        let drawWidth = CGFloat(cgImage.width) * scale
+        let drawHeight = CGFloat(cgImage.height) * scale
+        context.draw(cgImage, in: CGRect(
+            x: (CGFloat(width) - drawWidth) / 2,
+            y: (CGFloat(height) - drawHeight) / 2,
+            width: drawWidth, height: drawHeight))
         return true
     }
 }

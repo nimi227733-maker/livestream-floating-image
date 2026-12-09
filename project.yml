@@ -29,8 +29,8 @@ targets:
       path: FloatingImageApp/Info.plist
       properties:
         CFBundleDisplayName: 直播悬浮图
-        CFBundleShortVersionString: "0.7.0"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "0.8.0"
+        CFBundleVersion: "8"
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework

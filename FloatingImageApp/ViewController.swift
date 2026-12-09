@@ -40,12 +40,13 @@ final class ViewController: UIViewController {
         }
         pipManager.onItemReady = { [weak self] in
             guard let self else { return }
-            UIView.animate(withDuration: 0.25) { self.previewImageView.alpha = 0 }
+            self.previewImageView.alpha = 0; self.previewImageView.isHidden = true
         }
         pipManager.onPreviewReady = { [weak self] ready in
             guard let self else { return }
-            UIView.animate(withDuration: 0.25) {
-                if ready { self.previewImageView.alpha = 0 }
+            if ready {
+                self.previewImageView.alpha = 0
+                self.previewImageView.isHidden = true
             }
         }
         // Default: bundled known-good video, playable/testable on
@@ -54,9 +55,10 @@ final class ViewController: UIViewController {
         pickedImage = UIImage(named: "banner") ?? ImageRenderer.placeholder()
         if let pickedImage {
             previewImageView.image = pickedImage
-            let aspect = pickedImage.size.width / max(pickedImage.size.height, 1)
+            // Player layer frame must not be wider than 16:9 or PiP
+            // never becomes possible; banner itself is 2.86:1.
             previewAspectConstraint = previewContainer.heightAnchor.constraint(
-                equalTo: previewContainer.widthAnchor, multiplier: 1.0 / aspect
+                equalTo: previewContainer.widthAnchor, multiplier: 9.0 / 16.0
             )
             previewAspectConstraint?.isActive = true
         }
@@ -74,6 +76,24 @@ final class ViewController: UIViewController {
     // MARK: - UI construction
 
     private func buildUI() {
+        // Title + preview pinned outside the scroll view so the
+        // AVPlayerLayer is always fully visible and never clipped
+        // by scrolling (PiP requires a visible layer).
+        let titleLabel = UILabel()
+        titleLabel.text = "直播悬浮图"
+        titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(titleLabel)
+        previewContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(previewContainer)
+        NSLayoutConstraint.activate([
+            titleLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            titleLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            previewContainer.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
+            previewContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            previewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20)
+        ])
+
         let scrollView = UIScrollView()
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollView)
@@ -85,7 +105,7 @@ final class ViewController: UIViewController {
         scrollView.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.topAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: 16),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -95,15 +115,8 @@ final class ViewController: UIViewController {
             stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24)
         ])
 
-        let titleLabel = UILabel()
-        titleLabel.text = "直播悬浮图"
-        titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
-
         // AVPlayerLayer preview / PiP source.
         let preview = previewContainer
-        preview.translatesAutoresizingMaskIntoConstraints = false
-        preview.layer.cornerRadius = 12
-        preview.clipsToBounds = true
         preview.backgroundColor = .black
         let pipView = pipManager.playerView
         pipView.translatesAutoresizingMaskIntoConstraints = false
@@ -159,8 +172,6 @@ final class ViewController: UIViewController {
         helpLabel.textColor = .secondaryLabel
         helpLabel.numberOfLines = 0
 
-        stack.addArrangedSubview(titleLabel)
-        stack.addArrangedSubview(preview)
         stack.addArrangedSubview(pickButton)
         stack.addArrangedSubview(makeSectionLabel("窗口比例"))
         stack.addArrangedSubview(aspectControl)
@@ -237,15 +248,11 @@ final class ViewController: UIViewController {
         )
         opacityLabel.text = "图片不透明度：\(Int(opacitySlider.value * 100))%"
 
-        // Keep the preview box at the same aspect as the PiP window.
-        let effectiveAspect = rendered.size.width / max(rendered.size.height, 1)
-        previewAspectConstraint?.isActive = false
-        previewAspectConstraint = previewContainer.heightAnchor.constraint(
-            equalTo: previewContainer.widthAnchor, multiplier: 1.0 / effectiveAspect
-        )
-        previewAspectConstraint?.isActive = true
+        // Preview box stays 16:9 regardless of image aspect (PiP
+        // requirement); video letterboxes inside it.
 
         previewImageView.image = rendered
+        previewImageView.isHidden = false
         previewImageView.alpha = 1
         pipManager.update(image: rendered)
     }
