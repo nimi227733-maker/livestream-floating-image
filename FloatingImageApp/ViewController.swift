@@ -161,6 +161,7 @@ final class ViewController: UIViewController {
         if pipManager.isActive {
             pipManager.stop()
         } else {
+            statusLabel.text = "正在打开悬浮窗…"
             pipManager.start()
         }
     }

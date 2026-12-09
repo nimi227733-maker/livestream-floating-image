@@ -21,6 +21,10 @@ final class PiPManager: NSObject {
     private var frameTimer: DispatchSourceTimer?
     private var silentPlayer: AVAudioPlayer?
     private var timebase: CMTimebase?
+    private var possibleObservation: NSKeyValueObservation?
+    private var pendingStart = false
+    private var startDeadline: Date?
+    private var retryTimer: DispatchSourceTimer?
 
     var isActive: Bool {
         pipController?.isPictureInPictureActive ?? false
@@ -37,10 +41,17 @@ final class PiPManager: NSObject {
     /// Update the image shown in the preview and (if running) in PiP.
     func update(image: UIImage) {
         currentImage = image
+        // Keep feeding frames continuously, not just one frame: a single
+        // frame expires after its duration, the layer goes idle, and
+        // isPictureInPicturePossible stays false, so a later
+        // startPictureInPicture() silently does nothing.
         enqueueFrame()
+        startFrameTimer()
     }
 
     func start() {
+        // Immediate feedback so a tap never looks like "no reaction".
+        onStateChange?(false, "正在打开悬浮窗…")
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             onStateChange?(false, "这台手机不支持画中画悬浮窗")
             return
@@ -53,21 +64,88 @@ final class PiPManager: NSObject {
             onStateChange?(false, "请先选择图片")
             return
         }
+        if pipController.isPictureInPictureActive { return }
         activateAudioSession()
+        // Flush any stale/failed frames, then feed fresh ones.
+        if displayView.sampleBufferLayer.status == .failed {
+            displayView.sampleBufferLayer.flush()
+        }
         enqueueFrame()
         startFrameTimer()
-        // Give the layer a beat to receive the first frame before PiP
-        // takes over the view; starting immediately can show black.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, !pipController.isPictureInPictureActive else { return }
+        pipController.invalidatePlaybackState()
+
+        // startPictureInPicture() is a silent no-op while
+        // isPictureInPicturePossible is false, so wait/retry until the
+        // system says PiP is possible (KVO + polling fallback), with a
+        // timeout that reports diagnostics instead of doing nothing.
+        pendingStart = true
+        startDeadline = Date().addingTimeInterval(6)
+        attemptStart()
+        startRetryTimer()
+    }
+
+    private func attemptStart() {
+        guard pendingStart, let pipController else { return }
+        if pipController.isPictureInPictureActive {
+            pendingStart = false
+            stopRetryTimer()
+            return
+        }
+        enqueueFrame()
+        if pipController.isPictureInPicturePossible {
             pipController.startPictureInPicture()
         }
     }
 
+    private func startRetryTimer() {
+        stopRetryTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.pendingStart else { return }
+            if let deadline = self.startDeadline, Date() > deadline {
+                self.pendingStart = false
+                self.stopRetryTimer()
+                self.onStateChange?(false, self.diagnosticMessage())
+                return
+            }
+            self.attemptStart()
+        }
+        timer.resume()
+        retryTimer = timer
+    }
+
+    private func stopRetryTimer() {
+        retryTimer?.cancel()
+        retryTimer = nil
+    }
+
+    private func diagnosticMessage() -> String {
+        let layer = displayView.sampleBufferLayer
+        let possible = pipController?.isPictureInPicturePossible ?? false
+        let layerState: String
+        switch layer.status {
+        case .unknown: layerState = "未收到画面"
+        case .rendering: layerState = "画面正常"
+        case .failed: layerState = "画面出错"
+        @unknown default: layerState = "未知"
+        }
+        var message = "悬浮窗没打开：系统还没准备好（可打开=\(possible ? "是" : "否")，\(layerState)）"
+        if let error = layer.error {
+            message += "，错误：\(error.localizedDescription)"
+        }
+        message += "。请确认预览图能看见，再点一次开始；还不行就重开 App"
+        return message
+    }
+
     func stop() {
+        pendingStart = false
+        stopRetryTimer()
         pipController?.stopPictureInPicture()
-        stopFrameTimer()
         stopSilentAudio()
+        // Keep the frame timer running so the preview stays live and PiP
+        // remains possible for the next start.
+        if currentImage != nil { startFrameTimer() }
     }
 
     // MARK: - Setup
@@ -80,6 +158,15 @@ final class PiPManager: NSObject {
             timebaseOut: &created
         )
         if status == noErr, let created {
+            // Anchor the timebase at zero "now" so frame presentation
+            // timestamps (taken from this timebase) line up with what
+            // the layer expects; without an anchor frames can be
+            // scheduled far in the future and never render.
+            CMTimebaseSetAnchorTime(
+                created,
+                time: .zero,
+                sourceTime: CMClockGetTime(CMClockGetHostTimeClock())
+            )
             CMTimebaseSetRate(created, rate: 1.0)
             timebase = created
             displayView.sampleBufferLayer.controlTimebase = created
@@ -98,6 +185,14 @@ final class PiPManager: NSObject {
         controller.requiresLinearPlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = false
         pipController = controller
+        // Start as soon as the system reports PiP is possible, if the
+        // user already tapped 开始悬浮窗.
+        possibleObservation = controller.observe(
+            \.isPictureInPicturePossible, options: [.new]
+        ) { [weak self] _, change in
+            guard change.newValue == true else { return }
+            DispatchQueue.main.async { self?.attemptStart() }
+        }
     }
 
     // MARK: - Audio (keeps the app alive in the background for PiP)
@@ -195,7 +290,9 @@ final class PiPManager: NSObject {
         let now = timebase.map { CMTimebaseGetTime($0) }
             ?? CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(
-            duration: CMTime(seconds: 1, preferredTimescale: 600),
+            // Match the 2 fps feed; a longer duration than the feed
+            // interval makes frames overlap and can stall the layer.
+            duration: CMTime(value: 1, timescale: 2),
             presentationTimeStamp: now,
             decodeTimeStamp: .invalid
         )
@@ -208,6 +305,15 @@ final class PiPManager: NSObject {
             sampleBufferOut: &sampleBuffer
         )
         guard status == noErr, let sampleBuffer else { return }
+
+        // Show this frame right away instead of waiting for its PTS;
+        // otherwise the layer may sit idle and PiP never becomes
+        // possible.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: true
+        ) as? [NSMutableDictionary], let first = attachments.first {
+            first[kCMSampleAttachmentKey_DisplayImmediately] = true
+        }
 
         let layer = displayView.sampleBufferLayer
         if layer.status == .failed {
@@ -260,6 +366,8 @@ extension PiPManager: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        pendingStart = false
+        stopRetryTimer()
         onStateChange?(true, "悬浮窗已打开，去快手开直播吧")
     }
 
@@ -267,15 +375,17 @@ extension PiPManager: AVPictureInPictureControllerDelegate {
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
-        stopFrameTimer()
+        pendingStart = false
+        stopRetryTimer()
         stopSilentAudio()
-        onStateChange?(false, "悬浮窗打开失败：\(error.localizedDescription)")
+        onStateChange?(false, "悬浮窗打开失败：\(error.localizedDescription)，再点一次开始试试")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        stopFrameTimer()
+        pendingStart = false
+        stopRetryTimer()
         stopSilentAudio()
         onStateChange?(false, "悬浮窗已关闭")
     }
