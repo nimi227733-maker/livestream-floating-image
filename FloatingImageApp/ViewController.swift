@@ -10,6 +10,11 @@ final class ViewController: UIViewController {
     private let opacitySlider = UISlider()
     private let startStopButton = UIButton(type: .system)
     private var previewAspectConstraint: NSLayoutConstraint?
+    // Preview is a plain UIImageView, independent of the PiP sample-buffer
+    // layer, so the chosen image is always visible even if the layer is
+    // still warming up. The PiP layer sits underneath in the same frame.
+    private let previewContainer = UIView()
+    private let previewImageView = UIImageView()
 
     // Segmented-control choices, kept in sync with the titles below.
     private let aspectChoices: [CGFloat?] = [nil, 16.0 / 9.0, 4.0 / 3.0, 1.0, 9.0 / 16.0]
@@ -34,6 +39,11 @@ final class ViewController: UIViewController {
         }
         pickedImage = ImageRenderer.placeholder()
         refreshRenderedImage()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        pipManager.refreshFrame()
     }
 
     // MARK: - UI construction
@@ -64,11 +74,28 @@ final class ViewController: UIViewController {
         titleLabel.text = "直播悬浮图"
         titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
 
-        // The PiP source view doubles as the preview.
-        let preview = pipManager.displayView
+        // PiP source layer underneath, UIImageView preview on top.
+        let preview = previewContainer
         preview.translatesAutoresizingMaskIntoConstraints = false
         preview.layer.cornerRadius = 12
         preview.clipsToBounds = true
+        preview.backgroundColor = .black
+        let pipView = pipManager.displayView
+        pipView.translatesAutoresizingMaskIntoConstraints = false
+        preview.addSubview(pipView)
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.contentMode = .scaleAspectFit
+        preview.addSubview(previewImageView)
+        NSLayoutConstraint.activate([
+            pipView.topAnchor.constraint(equalTo: preview.topAnchor),
+            pipView.leadingAnchor.constraint(equalTo: preview.leadingAnchor),
+            pipView.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
+            pipView.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
+            previewImageView.topAnchor.constraint(equalTo: preview.topAnchor),
+            previewImageView.leadingAnchor.constraint(equalTo: preview.leadingAnchor),
+            previewImageView.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
+            previewImageView.bottomAnchor.constraint(equalTo: preview.bottomAnchor)
+        ])
 
         let pickButton = makeButton(title: "选择图片", filled: false)
         pickButton.addTarget(self, action: #selector(pickImage), for: .touchUpInside)
@@ -185,12 +212,12 @@ final class ViewController: UIViewController {
         // Keep the preview box at the same aspect as the PiP window.
         let effectiveAspect = rendered.size.width / max(rendered.size.height, 1)
         previewAspectConstraint?.isActive = false
-        let preview = pipManager.displayView
-        previewAspectConstraint = preview.heightAnchor.constraint(
-            equalTo: preview.widthAnchor, multiplier: 1.0 / effectiveAspect
+        previewAspectConstraint = previewContainer.heightAnchor.constraint(
+            equalTo: previewContainer.widthAnchor, multiplier: 1.0 / effectiveAspect
         )
         previewAspectConstraint?.isActive = true
 
+        previewImageView.image = rendered
         pipManager.update(image: rendered)
     }
 }

@@ -41,6 +41,9 @@ final class PiPManager: NSObject {
     /// Update the image shown in the preview and (if running) in PiP.
     func update(image: UIImage) {
         currentImage = image
+        // Clear queued frames from the previous image / a failed state
+        // so the new image is not stuck behind stale timestamps.
+        displayView.sampleBufferLayer.flush()
         // Keep feeding frames continuously, not just one frame: a single
         // frame expires after its duration, the layer goes idle, and
         // isPictureInPicturePossible stays false, so a later
@@ -82,6 +85,12 @@ final class PiPManager: NSObject {
         startDeadline = Date().addingTimeInterval(6)
         attemptStart()
         startRetryTimer()
+    }
+
+    /// Re-feed a frame after layout changes (layer bounds were zero
+    /// when the first frame was enqueued, which can leave it black).
+    func refreshFrame() {
+        enqueueFrame()
     }
 
     private func attemptStart() {
