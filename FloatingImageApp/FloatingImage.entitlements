@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  本原型只用公开的画中画（PiP）接口，不需要任何私有权限。
+  这个空的 entitlements 文件只是给 TrollStore 的 ldid 假签名用，
+  让 IPA 能被巨魔正常安装。不要往里面加私有 entitlement，
+  加错了在 iOS 15 上可能直接闪退。
+-->
+<dict/>
+</plist>

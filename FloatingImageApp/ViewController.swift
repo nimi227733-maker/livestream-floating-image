@@ -1,0 +1,216 @@
+import PhotosUI
+import UIKit
+
+final class ViewController: UIViewController {
+    private let pipManager = PiPManager()
+    private var pickedImage: UIImage?
+
+    private let statusLabel = UILabel()
+    private let opacityLabel = UILabel()
+    private let opacitySlider = UISlider()
+    private let startStopButton = UIButton(type: .system)
+    private var previewAspectConstraint: NSLayoutConstraint?
+
+    // Segmented-control choices, kept in sync with the titles below.
+    private let aspectChoices: [CGFloat?] = [nil, 16.0 / 9.0, 4.0 / 3.0, 1.0, 9.0 / 16.0]
+    private let backgroundChoices: [UIColor] = [.black, .white, .gray]
+
+    private let aspectControl = UISegmentedControl(
+        items: ["原图", "16:9", "4:3", "1:1", "9:16"]
+    )
+    private let fillControl = UISegmentedControl(items: ["完整显示", "填满裁剪"])
+    private let backgroundControl = UISegmentedControl(items: ["黑底", "白底", "灰底"])
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "直播悬浮图"
+        view.backgroundColor = .systemBackground
+        buildUI()
+        pipManager.onStateChange = { [weak self] isActive, message in
+            self?.statusLabel.text = message
+            self?.startStopButton.setTitle(
+                isActive ? "关闭悬浮窗" : "开始悬浮窗", for: .normal
+            )
+        }
+        pickedImage = ImageRenderer.placeholder()
+        refreshRenderedImage()
+    }
+
+    // MARK: - UI construction
+
+    private func buildUI() {
+        let scrollView = UIScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24)
+        ])
+
+        let titleLabel = UILabel()
+        titleLabel.text = "直播悬浮图"
+        titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
+
+        // The PiP source view doubles as the preview.
+        let preview = pipManager.displayView
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        preview.layer.cornerRadius = 12
+        preview.clipsToBounds = true
+
+        let pickButton = makeButton(title: "选择图片", filled: false)
+        pickButton.addTarget(self, action: #selector(pickImage), for: .touchUpInside)
+
+        startStopButton.setTitle("开始悬浮窗", for: .normal)
+        styleButton(startStopButton, filled: true)
+        startStopButton.addTarget(self, action: #selector(togglePiP), for: .touchUpInside)
+
+        statusLabel.text = "先选一张图片，再点「开始悬浮窗」"
+        statusLabel.font = .systemFont(ofSize: 15)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.numberOfLines = 0
+
+        aspectControl.selectedSegmentIndex = 0
+        fillControl.selectedSegmentIndex = 0
+        backgroundControl.selectedSegmentIndex = 0
+        for control in [aspectControl, fillControl, backgroundControl] {
+            control.addTarget(self, action: #selector(settingsChanged), for: .valueChanged)
+        }
+
+        opacitySlider.minimumValue = 0.2
+        opacitySlider.maximumValue = 1.0
+        opacitySlider.value = 1.0
+        opacitySlider.addTarget(self, action: #selector(settingsChanged), for: .valueChanged)
+        opacityLabel.font = .systemFont(ofSize: 15)
+
+        let helpLabel = UILabel()
+        helpLabel.text = """
+        用法：选好图片 → 点「开始悬浮窗」→ 切到快手开直播，图片会悬浮在上面，可以用手指拖到任意位置，双指捏合可以放大缩小。
+        注意：悬浮窗本身不能变透明，上面调的是图片的不透明度；点一下悬浮窗可能会出现系统按钮，这是苹果画中画自带的。
+        """
+        helpLabel.font = .systemFont(ofSize: 14)
+        helpLabel.textColor = .secondaryLabel
+        helpLabel.numberOfLines = 0
+
+        stack.addArrangedSubview(titleLabel)
+        stack.addArrangedSubview(preview)
+        stack.addArrangedSubview(pickButton)
+        stack.addArrangedSubview(makeSectionLabel("窗口比例"))
+        stack.addArrangedSubview(aspectControl)
+        stack.addArrangedSubview(makeSectionLabel("图片显示方式"))
+        stack.addArrangedSubview(fillControl)
+        stack.addArrangedSubview(makeSectionLabel("背景颜色"))
+        stack.addArrangedSubview(backgroundControl)
+        stack.addArrangedSubview(opacityLabel)
+        stack.addArrangedSubview(opacitySlider)
+        stack.addArrangedSubview(startStopButton)
+        stack.addArrangedSubview(statusLabel)
+        stack.addArrangedSubview(helpLabel)
+    }
+
+    private func makeSectionLabel(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.text = text
+        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        return label
+    }
+
+    private func makeButton(title: String, filled: Bool) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setTitle(title, for: .normal)
+        styleButton(button, filled: filled)
+        return button
+    }
+
+    private func styleButton(_ button: UIButton, filled: Bool) {
+        button.titleLabel?.font = .systemFont(ofSize: 18, weight: .semibold)
+        button.layer.cornerRadius = 12
+        button.contentEdgeInsets = UIEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        if filled {
+            button.backgroundColor = .systemBlue
+            button.setTitleColor(.white, for: .normal)
+        } else {
+            button.backgroundColor = .secondarySystemBackground
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func pickImage() {
+        var configuration = PHPickerConfiguration()
+        configuration.filter = .images
+        configuration.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    @objc private func togglePiP() {
+        if pipManager.isActive {
+            pipManager.stop()
+        } else {
+            pipManager.start()
+        }
+    }
+
+    @objc private func settingsChanged() {
+        refreshRenderedImage()
+    }
+
+    private func refreshRenderedImage() {
+        guard let pickedImage else { return }
+        let aspect = aspectChoices[aspectControl.selectedSegmentIndex]
+        let rendered = ImageRenderer.render(
+            image: pickedImage,
+            aspectRatio: aspect,
+            fillMode: fillControl.selectedSegmentIndex == 0 ? .fit : .fill,
+            opacity: CGFloat(opacitySlider.value),
+            background: backgroundChoices[backgroundControl.selectedSegmentIndex]
+        )
+        opacityLabel.text = "图片不透明度：\(Int(opacitySlider.value * 100))%"
+
+        // Keep the preview box at the same aspect as the PiP window.
+        let effectiveAspect = rendered.size.width / max(rendered.size.height, 1)
+        previewAspectConstraint?.isActive = false
+        let preview = pipManager.displayView
+        previewAspectConstraint = preview.heightAnchor.constraint(
+            equalTo: preview.widthAnchor, multiplier: 1.0 / effectiveAspect
+        )
+        previewAspectConstraint?.isActive = true
+
+        pipManager.update(image: rendered)
+    }
+}
+
+// MARK: - PHPickerViewControllerDelegate
+
+extension ViewController: PHPickerViewControllerDelegate {
+    func picker(
+        _ picker: PHPickerViewController,
+        didFinishPicking results: [PHPickerResult]
+    ) {
+        picker.dismiss(animated: true)
+        guard let provider = results.first?.itemProvider,
+              provider.canLoadObject(ofClass: UIImage.self) else { return }
+        provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
+            guard let image = object as? UIImage else { return }
+            DispatchQueue.main.async {
+                self?.pickedImage = image
+                self?.statusLabel.text = "图片已选好，点「开始悬浮窗」"
+                self?.refreshRenderedImage()
+            }
+        }
+    }
+}

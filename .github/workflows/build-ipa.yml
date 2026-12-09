@@ -1,0 +1,55 @@
+name: Build FloatingImage IPA
+
+# 没有 Mac 时用 GitHub Actions 的 macOS 机器编译。
+# 产物是未签名 + ldid 假签名的 IPA，用巨魔（TrollStore）安装。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer \
+            || sudo xcode-select -s /Applications/Xcode.app/Contents/Developer \
+            || xcode-select -p
+          xcodebuild -version
+
+      - name: Install XcodeGen and ldid
+        run: brew install xcodegen ldid
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild build \
+            -project FloatingImage.xcodeproj \
+            -scheme FloatingImage \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Fakesign for TrollStore and package IPA
+        run: |
+          APP=build/DerivedData/Build/Products/Release-iphoneos/FloatingImage.app
+          ldid -SFloatingImageApp/FloatingImage.entitlements "$APP/FloatingImage"
+          rm -rf build/Payload && mkdir -p build/Payload
+          ditto "$APP" build/Payload/FloatingImage.app
+          (cd build && zip -qr FloatingImage.ipa Payload)
+          ls -lh build/FloatingImage.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatingImage-ipa
+          path: build/FloatingImage.ipa
+          if-no-files-found: error

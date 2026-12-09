@@ -1,0 +1,37 @@
+name: FloatingImage
+options:
+  bundleIdPrefix: dev.floatingimage
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.0"
+targets:
+  FloatingImage:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: FloatingImageApp
+        excludes:
+          - "Info.plist"
+          - "FloatingImage.entitlements"
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: dev.floatingimage.app
+        PRODUCT_NAME: FloatingImage
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_ENTITLEMENTS: FloatingImageApp/FloatingImage.entitlements
+    info:
+      path: FloatingImageApp/Info.plist
+      properties:
+        CFBundleDisplayName: 直播悬浮图
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: PhotosUI.framework
