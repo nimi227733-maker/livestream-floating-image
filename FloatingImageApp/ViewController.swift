@@ -48,8 +48,20 @@ final class ViewController: UIViewController {
                 if ready { self.previewImageView.alpha = 0 }
             }
         }
-        pickedImage = ImageRenderer.placeholder()
-        refreshRenderedImage()
+        // Default: bundled known-good video, playable/testable on
+        // launch without runtime video generation. Picking an image
+        // switches to the custom-image path.
+        pickedImage = UIImage(named: "banner") ?? ImageRenderer.placeholder()
+        if let pickedImage {
+            previewImageView.image = pickedImage
+            let aspect = pickedImage.size.width / max(pickedImage.size.height, 1)
+            previewAspectConstraint = previewContainer.heightAnchor.constraint(
+                equalTo: previewContainer.widthAnchor, multiplier: 1.0 / aspect
+            )
+            previewAspectConstraint?.isActive = true
+        }
+        statusLabel.text = "正在加载内置画面…"
+        pipManager.loadBundledDefaultVideo()
     }
 
     // MARK: - UI construction
@@ -113,7 +125,7 @@ final class ViewController: UIViewController {
         styleButton(startStopButton, filled: true)
         startStopButton.addTarget(self, action: #selector(togglePiP), for: .touchUpInside)
 
-        statusLabel.text = "先选一张图片，再点「开始悬浮窗」"
+        statusLabel.text = "正在加载内置画面…"
         statusLabel.font = .systemFont(ofSize: 15)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0

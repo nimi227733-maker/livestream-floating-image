@@ -45,6 +45,7 @@ final class PiPManager: NSObject {
 
     private var currentImage: UIImage?
     private var currentVideoURL: URL?
+    private var currentVideoIsBundled = false
     private var generation = 0
     private var debounceWorkItem: DispatchWorkItem?
     private var pendingStart = false
@@ -85,6 +86,19 @@ final class PiPManager: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
+    /// Load the CI-generated known-good bundled video (default.mp4,
+    /// H.264 yuv420p + silent AAC) so PiP can be tested on launch
+    /// without depending on the runtime AVAssetWriter path.
+    func loadBundledDefaultVideo() {
+        guard let url = Bundle.main.url(forResource: "default", withExtension: "mp4") else {
+            onStateChange?(false, "内置测试视频缺失，请选择图片")
+            return
+        }
+        generation += 1
+        onStateChange?(false, "正在加载内置画面…")
+        installVideo(url: url, isBundled: true)
+    }
+
     func start() {
         onStateChange?(false, "正在打开悬浮窗…")
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
@@ -93,7 +107,7 @@ final class PiPManager: NSObject {
         guard pipController != nil else {
             onStateChange?(false, "悬浮窗初始化失败，请重开 App 再试"); return
         }
-        guard currentImage != nil else {
+        guard currentImage != nil || currentVideoURL != nil else {
             onStateChange?(false, "请先选择图片"); return
         }
         if isActive { return }
@@ -166,6 +180,9 @@ final class PiPManager: NSObject {
                 return
             }
             self.attemptStart()
+            if self.pendingStart {
+                self.onStateChange?(false, "正在打开悬浮窗…\n" + self.diagnosticDetails())
+            }
         }
         timer.resume()
         retryTimer = timer
@@ -173,21 +190,43 @@ final class PiPManager: NSObject {
 
     private func stopRetryTimer() { retryTimer?.cancel(); retryTimer = nil }
 
-    private func diagnosticMessage() -> String {
+    private func diagnosticDetails() -> String {
         let possible = pipController?.isPictureInPicturePossible ?? false
+        let item = player.currentItem
         let itemState: String
-        switch player.currentItem?.status {
+        switch item?.status {
         case .readyToPlay: itemState = "视频正常"
         case .failed: itemState = "视频出错"
         case .unknown, .none: itemState = "视频未就绪"
         @unknown default: itemState = "视频未知"
         }
-        var message = "悬浮窗没打开（可打开=\(possible ? "是" : "否")，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)）"
-        if let error = player.currentItem?.error ?? lastWriterError.map({ NSError(domain: "writer", code: 0, userInfo: [NSLocalizedDescriptionKey: $0]) }) {
-            message += "，错误：\(error.localizedDescription)"
+        let timeControl: String
+        switch player.timeControlStatus {
+        case .paused: timeControl = "paused"
+        case .waitingToPlayAtSpecifiedRate: timeControl = "waiting"
+        case .playing: timeControl = "playing"
+        @unknown default: timeControl = "unknown"
         }
-        message += "。请重开 App 再试一次"
-        return message
+        let reason = player.reasonForWaitingToPlay?.rawValue ?? "无"
+        func seconds(_ time: CMTime?) -> String {
+            guard let time, time.isNumeric else { return "未知" }
+            return String(format: "%.1f", CMTimeGetSeconds(time))
+        }
+        var details = "可打开=\(possible ? "是" : "否")，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)，状态=\(timeControl)，等待原因=\(reason)，时长=\(seconds(item?.duration))秒，当前=\(seconds(item?.currentTime()))秒，可持续播放=\(item?.isPlaybackLikelyToKeepUp == true ? "是" : "否")，缓冲空=\(item?.isPlaybackBufferEmpty == true ? "是" : "否")"
+        if let error = player.error {
+            details += "，播放器错误：\(error.localizedDescription)"
+        }
+        if let error = item?.error {
+            details += "，视频错误：\(error.localizedDescription)"
+        }
+        if let lastWriterError {
+            details += "，生成错误：\(lastWriterError)"
+        }
+        return details
+    }
+
+    private func diagnosticMessage() -> String {
+        "悬浮窗没打开（" + diagnosticDetails() + "）。请重开 App 再试一次"
     }
 
     // MARK: - Video generation
@@ -207,15 +246,16 @@ final class PiPManager: NSObject {
                     self.onStateChange?(false, "图片处理失败：\(error.localizedDescription)，请换一张图片再试")
                 case .success(let url):
                     self.lastWriterError = nil
-                    self.installVideo(url: url)
+                    self.installVideo(url: url, isBundled: false)
                 }
             }
         }
     }
 
-    private func installVideo(url: URL) {
-        let oldURL = currentVideoURL
+    private func installVideo(url: URL, isBundled: Bool) {
+        let oldURL = currentVideoIsBundled ? nil : currentVideoURL
         currentVideoURL = url
+        currentVideoIsBundled = isBundled
         activateAudioSession()
         let item = AVPlayerItem(url: url)
         itemStatusObservation?.invalidate()

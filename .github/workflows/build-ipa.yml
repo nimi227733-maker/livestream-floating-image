@@ -22,7 +22,13 @@ jobs:
           xcodebuild -version
 
       - name: Install XcodeGen and ldid
-        run: brew install xcodegen ldid
+        run: brew install xcodegen ldid ffmpeg
+
+      - name: Generate bundled default video
+        run: |
+          ffmpeg -y -loop 1 -i FloatingImageApp/banner.png             -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100             -vf "scale=1280:448" -r 30 -t 6             -c:v libx264 -pix_fmt yuv420p -profile:v high -level 4.0             -c:a aac -b:a 64k -shortest -movflags +faststart             FloatingImageApp/default.mp4
+          ffprobe -v error -show_entries stream=codec_name,width,height,pix_fmt             -show_entries format=duration,size             -of default=noprint_wrappers=1 FloatingImageApp/default.mp4
+          ls -lh FloatingImageApp/default.mp4
 
       - name: Generate project
         run: xcodegen generate
@@ -45,6 +51,7 @@ jobs:
           rm -rf build/Payload && mkdir -p build/Payload
           ditto "$APP" build/Payload/FloatingImage.app
           (cd build && zip -qr FloatingImage.ipa Payload)
+          ls -lh "$APP/default.mp4" "$APP/banner.png"
           ls -lh build/FloatingImage.ipa
 
       - name: Upload IPA
