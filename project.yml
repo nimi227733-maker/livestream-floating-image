@@ -28,9 +28,23 @@ targets:
     info:
       path: FloatingImageApp/Info.plist
       properties:
+        CFBundleDevelopmentRegion: zh-Hans
         CFBundleDisplayName: 直播悬浮图
-        CFBundleShortVersionString: "0.10.0"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "0.11.0"
+        CFBundleVersion: "10"
+        ITSAppUsesNonExemptEncryption: false
+        LSRequiresIPhoneOS: true
+        NSPhotoLibraryUsageDescription: 选择一张图片显示在直播悬浮窗里
+        UIApplicationSupportsIndirectInputEvents: true
+        UIBackgroundModes:
+          - audio
+        UILaunchScreen: {}
+        UIRequiredDeviceCapabilities:
+          - arm64
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: AVKit.framework

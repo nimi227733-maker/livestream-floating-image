@@ -47,6 +47,8 @@ jobs:
       - name: Fakesign for TrollStore and package IPA
         run: |
           APP=build/DerivedData/Build/Products/Release-iphoneos/FloatingImage.app
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :NSPhotoLibraryUsageDescription' "$APP/Info.plist"
           ldid -SFloatingImageApp/FloatingImage.entitlements "$APP/FloatingImage"
           rm -rf build/Payload && mkdir -p build/Payload
           ditto "$APP" build/Payload/FloatingImage.app

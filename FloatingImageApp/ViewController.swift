@@ -29,7 +29,7 @@ final class ViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "直播悬浮图 v10"
+        title = "直播悬浮图 v11"
         view.backgroundColor = .systemBackground
         buildUI()
         pipManager.onStateChange = { [weak self] isActive, message in
@@ -75,7 +75,7 @@ final class ViewController: UIViewController {
         // AVPlayerLayer is always fully visible and never clipped
         // by scrolling (PiP requires a visible layer).
         let titleLabel = UILabel()
-        titleLabel.text = "直播悬浮图 v10"
+        titleLabel.text = "直播悬浮图 v11"
         titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(titleLabel)
