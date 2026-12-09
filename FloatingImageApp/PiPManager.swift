@@ -171,11 +171,7 @@ final class PiPManager: NSObject {
             // timestamps (taken from this timebase) line up with what
             // the layer expects; without an anchor frames can be
             // scheduled far in the future and never render.
-            CMTimebaseSetAnchorTime(
-                created,
-                time: .zero,
-                sourceTime: CMClockGetTime(CMClockGetHostTimeClock())
-            )
+            CMTimebaseSetTime(created, time: .zero)
             CMTimebaseSetRate(created, rate: 1.0)
             timebase = created
             displayView.sampleBufferLayer.controlTimebase = created
