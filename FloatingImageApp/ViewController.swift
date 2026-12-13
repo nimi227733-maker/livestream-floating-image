@@ -6,10 +6,11 @@ final class ViewController: UIViewController {
     private let statusLabel = UILabel()
     private let startStopButton = UIButton(type: .system)
     private let previewContainer = UIView()
+    private let diagLabel = UILabel()
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "直播悬浮图 v12"
+        title = "直播悬浮图 v13"
         view.backgroundColor = .systemBackground
         buildUI()
         pipManager.onStateChange = { [weak self] isActive, message in
@@ -18,6 +19,10 @@ final class ViewController: UIViewController {
                 isActive ? "关闭悬浮窗" : "开始悬浮窗", for: .normal
             )
         }
+        pipManager.onDiagnostics = { [weak self] text in self?.diagLabel.text = text }
+        diagLabel.font = .systemFont(ofSize: 12)
+        diagLabel.textColor = .tertiaryLabel
+        diagLabel.numberOfLines = 0
         statusLabel.text = "画面已就绪，上面是全皮肤 石头.bond，下面是北京时间，每秒更新。点「开始悬浮窗」"
     }
 
@@ -28,7 +33,7 @@ final class ViewController: UIViewController {
 
     private func buildUI() {
         let titleLabel = UILabel()
-        titleLabel.text = "直播悬浮图 v12"
+        titleLabel.text = "直播悬浮图 v13"
         titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(titleLabel)
@@ -80,7 +85,7 @@ final class ViewController: UIViewController {
         helpLabel.numberOfLines = 0
 
         let stack = UIStackView(arrangedSubviews: [
-            pickButton, startStopButton, statusLabel, helpLabel
+            pickButton, startStopButton, statusLabel, helpLabel, diagLabel
         ])
         stack.axis = .vertical
         stack.spacing = 16

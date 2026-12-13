@@ -30,8 +30,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleDisplayName: 直播悬浮图
-        CFBundleShortVersionString: "0.12.0"
-        CFBundleVersion: "12"
+        CFBundleShortVersionString: "0.13.0"
+        CFBundleVersion: "13"
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         NSPhotoLibraryUsageDescription: 选择一张图片显示在直播悬浮窗里

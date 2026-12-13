@@ -21,7 +21,7 @@ final class SampleBufferView: UIView {
     }
 }
 
-/// v12: live Beijing clock in the floating window.
+/// v13: live Beijing clock in the floating window.
 /// A bundled MP4 (v11) cannot show the current time, so frames are
 /// rendered on the fly (banner + HH:mm:ss, Asia/Shanghai) and fed to
 /// an AVSampleBufferDisplayLayer at 1 fps. PiP uses the iOS 15
@@ -32,6 +32,7 @@ final class SampleBufferView: UIView {
 final class PiPManager: NSObject {
     let previewView = SampleBufferView()
     var onStateChange: ((_ isActive: Bool, _ message: String) -> Void)?
+    var onDiagnostics: ((_ text: String) -> Void)?
 
     private var pipController: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
@@ -40,9 +41,13 @@ final class PiPManager: NSObject {
 
     private var bannerImage: UIImage?
     private var frameTimer: DispatchSourceTimer?
-    private var lastRenderedSecond = -1
     private var silentPlayer: AVAudioPlayer?
     private var pendingStart = false
+    private var pixelBufferPool: CVPixelBufferPool?
+    private var cachedPixelBuffer: CVPixelBuffer?
+    private var cachedSecond = -1
+    private var lastPTS = CMTime.negativeInfinity
+    private var enqueuedCount = 0
     private var startDeadline: Date?
 
     private static let canvasSize = CGSize(width: 1280, height: 720)
@@ -75,6 +80,7 @@ final class PiPManager: NSObject {
 
     func setImage(_ image: UIImage) {
         bannerImage = image
+        cachedPixelBuffer = nil; cachedSecond = -1
         enqueueFrame(force: true)
     }
 
@@ -163,15 +169,18 @@ final class PiPManager: NSObject {
             timebaseOut: &timebase
         )
         guard status == noErr, let timebase else { return }
-        CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
-        CMTimebaseSetRate(timebase, rate: 1.0)
+        let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+        CMTimebaseSetRateAndAnchorTime(timebase, rate: 1.0,
+                                       anchorTime: hostTime,
+                                       immediateSourceTime: hostTime)
         previewView.displayLayer.controlTimebase = timebase
+        lastPTS = .negativeInfinity
     }
 
     private func startFrameTimer() {
         frameTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.2, repeating: 0.2, leeway: .milliseconds(50))
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.25, leeway: .milliseconds(30))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.enqueueFrame(force: false)
@@ -184,29 +193,47 @@ final class PiPManager: NSObject {
     private func enqueueFrame(force: Bool) {
         let now = Date()
         let second = Int(now.timeIntervalSince1970)
-        guard force || second != lastRenderedSecond else { return }
-        lastRenderedSecond = second
-
         let layer = previewView.displayLayer
+        layer.preventsDisplaySleepDuringVideoPlayback = true
         if layer.status == .failed {
-            layer.flush()
+            layer.flushAndRemoveImage()
             setupTimebase()
+            cachedPixelBuffer = nil; cachedSecond = -1
         }
-        guard let image = renderFrame(at: now),
-              let pixelBuffer = makePixelBuffer(from: image)
-        else { return }
+        // Re-render only when the second changes; re-enqueue the cached
+        // buffer at 4 fps so the PiP render server always has a fresh
+        // sample (a single 1 fps sample can leave PiP black/stale).
+        if force || second != cachedSecond || cachedPixelBuffer == nil {
+            guard let image = renderFrame(at: now),
+                  let pb = makePixelBuffer(from: image) else { return }
+            cachedPixelBuffer = pb
+            cachedSecond = second
+        }
+        guard let pixelBuffer = cachedPixelBuffer else { return }
 
         var formatDescription: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(
+        let fdStatus = CMVideoFormatDescriptionCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
             imageBuffer: pixelBuffer,
             formatDescriptionOut: &formatDescription
         )
-        guard let formatDescription else { return }
+        guard fdStatus == noErr, let formatDescription else { return }
 
-        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        // PTS from the layer's own timebase, strictly increasing.
+        var pts: CMTime
+        if let tb = layer.controlTimebase {
+            pts = CMTimebaseGetTime(tb)
+        } else {
+            pts = CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        if !pts.isValid || pts <= lastPTS {
+            pts = lastPTS.isValid && lastPTS != .negativeInfinity
+                ? CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 4))
+                : CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        lastPTS = pts
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 1),
+            duration: CMTime(value: 1, timescale: 4),
             presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
@@ -229,6 +256,12 @@ final class PiPManager: NSObject {
             )
         }
         layer.enqueue(sampleBuffer)
+        enqueuedCount += 1
+        if enqueuedCount % 4 == 0 {
+            let st = layer.status == .rendering ? "rendering"
+                : layer.status == .failed ? "failed:\(layer.error?.localizedDescription ?? "?")" : "unknown"
+            onDiagnostics?("诊断 v13：已喂帧 \(enqueuedCount)，层状态 \(st)，可打开=\(pipController?.isPictureInPicturePossible == true ? "是" : "否")")
+        }
     }
 
     /// 1280x720 white canvas: banner on top, big Beijing time below.
@@ -279,19 +312,46 @@ final class PiPManager: NSObject {
         }
     }
 
+    /// IOSurface-backed BGRA buffer from a pool. CRITICAL for PiP:
+    /// the PiP window is rendered by a system process, so a plain
+    /// heap pixel buffer cannot be shared and PiP shows black
+    /// (the v12 bug). kCVPixelBufferIOSurfacePropertiesKey fixes it.
     private func makePixelBuffer(from image: UIImage) -> CVPixelBuffer? {
         guard let cgImage = image.cgImage else { return nil }
         let width = Int(Self.canvasSize.width)
         let height = Int(Self.canvasSize.height)
+        if pixelBufferPool == nil {
+            let poolAttrs: [String: Any] = [
+                kCVPixelBufferPoolMinimumBufferCountKey as String: 4
+            ]
+            let bufferAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            ]
+            var pool: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(
+                kCFAllocatorDefault, poolAttrs as CFDictionary,
+                bufferAttrs as CFDictionary, &pool) == kCVReturnSuccess
+            else { return nil }
+            pixelBufferPool = pool
+        }
         var pixelBuffer: CVPixelBuffer?
-        let attrs: [String: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-        ]
-        guard CVPixelBufferCreate(
-            kCFAllocatorDefault, width, height,
-            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer
-        ) == kCVReturnSuccess, let pixelBuffer else { return nil }
+        guard let pool = pixelBufferPool,
+              CVPixelBufferPoolCreatePixelBuffer(
+                kCFAllocatorDefault, pool, &pixelBuffer) == kCVReturnSuccess,
+              let pixelBuffer else { return nil }
+
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey,
+                              kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
 
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
@@ -304,6 +364,8 @@ final class PiPManager: NSObject {
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                 | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return nil }
+        context.setFillColor(UIColor.white.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixelBuffer
     }
