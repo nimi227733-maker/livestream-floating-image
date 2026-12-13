@@ -3,121 +3,95 @@ import AVKit
 import CoreMedia
 import UIKit
 
-final class PlayerLayerView: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+/// View whose backing layer is the sample-buffer display layer fed
+/// to Picture in Picture. The preview the user sees is exactly the
+/// PiP source, ticking clock included.
+final class SampleBufferView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var displayLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
-        playerLayer.videoGravity = .resizeAspect
-        playerLayer.backgroundColor = UIColor.black.cgColor
+        backgroundColor = .white
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.white.cgColor
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
     }
-    // No layoutSubviews layer-frame setting: this is the view's
-    // backing layer, UIKit manages its frame from the view frame.
 }
 
-/// v4: AVPlayerLayer PiP, but with a much simpler writer.
-/// v3 bugs fixed here:
-///  - pixel buffers now come from the adaptor's own pool (appending a
-///    foreign, reused CVPixelBuffer can silently produce an invalid file)
-///  - no silent-audio track (its append loop could stall the writer so
-///    the file never finished and the item stayed .unknown)
-///  - writer errors and file size are checked and surfaced in Chinese
-///  - single AVPlayer (no AVPlayerLooper copies) so item status /
-///    isReadyForDisplay observations refer to the item actually playing
+/// v12: live Beijing clock in the floating window.
+/// A bundled MP4 (v11) cannot show the current time, so frames are
+/// rendered on the fly (banner + HH:mm:ss, Asia/Shanghai) and fed to
+/// an AVSampleBufferDisplayLayer at 1 fps. PiP uses the iOS 15
+/// sample-buffer content source. UIBackgroundModes=audio (the v11
+/// fix, kept in project.yml) plus a silent looping audio player keep
+/// the process alive in the background so the clock keeps ticking
+/// while Kuaishou is in front.
 final class PiPManager: NSObject {
-    let playerView = PlayerLayerView()
+    let previewView = SampleBufferView()
     var onStateChange: ((_ isActive: Bool, _ message: String) -> Void)?
-    /// true when the video preview is actually displaying frames.
-    var onPreviewReady: ((Bool) -> Void)?
-    /// Fired when item readyToPlay so UI can remove covering preview.
-    var onItemReady: (() -> Void)?
 
-    let player = AVPlayer()
-    private(set) var isPiPActive = false
-    private weak var presentedPlayerViewController: AVPlayerViewController?
     private var pipController: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
-    private var itemStatusObservation: NSKeyValueObservation?
-    private var readyObservation: NSKeyValueObservation?
-    private var endObserver: NSObjectProtocol?
-
-    private var currentImage: UIImage?
-    private var currentVideoURL: URL?
-    private var currentVideoIsBundled = false
-    private var generation = 0
-    private var debounceWorkItem: DispatchWorkItem?
-    private var pendingStart = false
-    private var didRecreateDuringPendingStart = false
-    private var startDeadline: Date?
-    private var retryTimer: DispatchSourceTimer?
-    private var lastWriterError: String?
-
-    private let writerQueue = DispatchQueue(label: "dev.floatingimage.videowriter", qos: .userInitiated)
-
+    private(set) var isPiPActive = false
     var isActive: Bool { isPiPActive || (pipController?.isPictureInPictureActive ?? false) }
+
+    private var bannerImage: UIImage?
+    private var frameTimer: DispatchSourceTimer?
+    private var lastRenderedSecond = -1
+    private var silentPlayer: AVAudioPlayer?
+    private var pendingStart = false
+    private var startDeadline: Date?
+
+    private static let canvasSize = CGSize(width: 1280, height: 720)
+    private lazy var timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+    private lazy var dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
 
     override init() {
         super.init()
+        bannerImage = UIImage(named: "banner")
+        setupTimebase()
         activateAudioSession()
-        player.isMuted = false
-        player.volume = 0.01
-        player.automaticallyWaitsToMinimizeStalling = false
-        player.actionAtItemEnd = .none
-        playerView.playerLayer.player = player
-        // Do NOT create the PiP controller here: playerView is not in a
-        // window yet, and a controller created against a detached
-        // player layer can stay isPictureInPicturePossible == false
-        // forever (v6 device diagnostic: video playing, frame shown,
-        // but PiP never possible). ViewController calls
-        // attachToWindow() from viewDidAppear instead.
-        readyObservation = playerView.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
-            DispatchQueue.main.async {
-                self?.onPreviewReady?(layer.isReadyForDisplay)
-                if layer.isReadyForDisplay { self?.attemptStart() }
-            }
-        }
+        startSilentAudio()
+        startFrameTimer()
+        enqueueFrame(force: true)
     }
 
-    func update(image: UIImage) {
-        currentImage = image
-        generation += 1
-        let token = generation
-        onPreviewReady?(false)
-        onStateChange?(isActive, "正在生成悬浮窗画面…")
-        debounceWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.generateVideo(image: image, token: token) }
-        debounceWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    // MARK: - Public
+
+    func setImage(_ image: UIImage) {
+        bannerImage = image
+        enqueueFrame(force: true)
     }
 
-    /// Load the CI-generated known-good bundled video (default.mp4,
-    /// H.264 yuv420p + silent AAC) so PiP can be tested on launch
-    /// without depending on the runtime AVAssetWriter path.
-    func loadBundledDefaultVideo() {
-        guard let url = Bundle.main.url(forResource: "default", withExtension: "mp4") else {
-            onStateChange?(false, "内置测试视频缺失，请选择图片")
-            return
-        }
-        generation += 1
-        onStateChange?(false, "正在加载内置画面…")
-        installVideo(url: url, isBundled: true)
+    /// Call once previewView is in the window (viewDidAppear).
+    func attachToWindow() {
+        setupControllerIfNeeded()
+        enqueueFrame(force: true)
     }
 
     func start() {
-        onStateChange?(false, "正在打开悬浮窗…")
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             onStateChange?(false, "这台手机不支持画中画悬浮窗"); return
         }
-        // Layer is in the window by the time the user can tap. If a
-        // controller exists but PiP is still impossible, it was likely
-        // created against a detached layer — tear it down and recreate
-        // fresh against the now-attached layer.
-        if playerView.window != nil {
+        activateAudioSession()
+        startSilentAudio()
+        enqueueFrame(force: true)
+        if previewView.window != nil {
             if pipController == nil {
                 setupControllerIfNeeded()
             } else if !isActive, pipController?.isPictureInPicturePossible == false {
@@ -127,102 +101,37 @@ final class PiPManager: NSObject {
         guard pipController != nil else {
             onStateChange?(false, "悬浮窗初始化失败，请重开 App 再试"); return
         }
-        guard currentImage != nil || currentVideoURL != nil else {
-            onStateChange?(false, "请先选择图片"); return
-        }
         if isActive { return }
-        playNow()
         pendingStart = true
-        didRecreateDuringPendingStart = false
         startDeadline = Date().addingTimeInterval(10)
+        onStateChange?(false, "正在打开悬浮窗…")
         attemptStart()
-        startRetryTimer()
     }
 
     func stop() {
         pendingStart = false
-        stopRetryTimer()
         pipController?.stopPictureInPicture()
-        presentedPlayerViewController?.dismiss(animated: true)
-        presentedPlayerViewController = nil
-        restorePreviewPlayer()
-        playNow()
     }
 
-    /// v10: system player route. Custom AVPictureInPictureController
-    /// stayed isPictureInPicturePossible == false on device despite
-    /// perfect diagnostics, so present AVPlayerViewController (which
-    /// owns its PiP controller) with the same player. User taps the
-    /// PiP button in the player controls or swipes home (auto PiP
-    /// from inline, iOS 15).
-    func makePlayerViewController() -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.delegate = self
-        controller.allowsPictureInPicturePlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.showsPlaybackControls = true
-        controller.videoGravity = .resizeAspect
-        presentedPlayerViewController = controller
-        // Detach preview layer so the player drives only the system
-        // player's layer while presented / in PiP.
-        playerView.playerLayer.player = nil
-        return controller
-    }
-
-    func resumePlayback() { playNow() }
-
-    /// Called when main UI reappears; if system player was dismissed
-    /// without PiP, reattach player to preview layer.
-    func notePlayerDismissed() {
-        guard !isPiPActive else { return }
-        presentedPlayerViewController = nil
-        restorePreviewPlayer()
-        playNow()
-    }
-
-    private func restorePreviewPlayer() {
-        if playerView.playerLayer.player == nil {
-            playerView.playerLayer.player = player
-        }
-    }
-
-    private func playNow() {
-        activateAudioSession()
-        player.isMuted = false
-        player.volume = 0.01
-        if player.currentItem?.status == .readyToPlay {
-            player.playImmediately(atRate: 1.0)
-        } else {
-            player.play()
-        }
-    }
-
-    /// Call once playerView is in the window hierarchy (e.g. from
-    /// ViewController.viewDidAppear). Creating the controller before
-    /// that can leave isPictureInPicturePossible permanently false.
-    func attachToWindow() {
-        setupControllerIfNeeded()
-        playNow()
-        attemptStart()
-    }
+    // MARK: - PiP controller
 
     private func setupControllerIfNeeded(forceRecreate: Bool = false) {
         guard AVPictureInPictureController.isPictureInPictureSupported(),
-              playerView.window != nil
+              previewView.window != nil
         else { return }
         if pipController != nil, !forceRecreate { return }
         if isActive { return }
-        // Tear down any stale controller and its KVO before recreating,
-        // so observations never duplicate.
         possibleObservation?.invalidate()
         possibleObservation = nil
         pipController?.delegate = nil
         pipController = nil
-        guard let controller = AVPictureInPictureController(playerLayer: playerView.playerLayer)
-        else { return }
+        let source = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: previewView.displayLayer,
+            playbackDelegate: self
+        )
+        let controller = AVPictureInPictureController(contentSource: source)
         controller.delegate = self
-        controller.requiresLinearPlayback = false
+        controller.requiresLinearPlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         pipController = controller
         possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, change in
@@ -231,327 +140,228 @@ final class PiPManager: NSObject {
         }
     }
 
-    private func activateAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
-    }
-
     private func attemptStart() {
         guard pendingStart, let pipController else { return }
         if pipController.isPictureInPictureActive {
-            pendingStart = false; stopRetryTimer(); return
+            pendingStart = false; return
         }
-        if player.rate == 0 { playNow() }
         if pipController.isPictureInPicturePossible {
             pipController.startPictureInPicture()
+        } else if let deadline = startDeadline, Date() > deadline {
+            pendingStart = false
+            onStateChange?(false, "悬浮窗没打开（可打开=否）。请重开 App 再试一次")
         }
     }
 
-    private func startRetryTimer() {
-        stopRetryTimer()
+    // MARK: - Frame feeding
+
+    private func setupTimebase() {
+        var timebase: CMTimebase?
+        let status = CMTimebaseCreateWithMasterClock(
+            allocator: kCFAllocatorDefault,
+            masterClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        )
+        guard status == noErr, let timebase else { return }
+        CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+        CMTimebaseSetRate(timebase, rate: 1.0)
+        previewView.displayLayer.controlTimebase = timebase
+    }
+
+    private func startFrameTimer() {
+        frameTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.schedule(deadline: .now() + 0.2, repeating: 0.2, leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in
-            guard let self, self.pendingStart else { return }
-            if let deadline = self.startDeadline, Date() > deadline {
-                self.pendingStart = false
-                self.stopRetryTimer()
-                self.onStateChange?(false, self.diagnosticMessage())
-                return
-            }
-            // One mid-retry recreation in case the controller created
-            // on appear still never becomes possible.
-            if !self.didRecreateDuringPendingStart,
-               self.playerView.window != nil,
-               self.pipController?.isPictureInPicturePossible == false,
-               let deadline = self.startDeadline,
-               Date() > deadline.addingTimeInterval(-8) {
-                self.didRecreateDuringPendingStart = true
-                self.setupControllerIfNeeded(forceRecreate: true)
-            }
-            self.attemptStart()
-            if self.pendingStart {
-                self.onStateChange?(false, "正在打开悬浮窗…\n" + self.diagnosticDetails())
-            }
+            guard let self else { return }
+            self.enqueueFrame(force: false)
+            if self.pendingStart { self.attemptStart() }
         }
         timer.resume()
-        retryTimer = timer
+        frameTimer = timer
     }
 
-    private func stopRetryTimer() { retryTimer?.cancel(); retryTimer = nil }
+    private func enqueueFrame(force: Bool) {
+        let now = Date()
+        let second = Int(now.timeIntervalSince1970)
+        guard force || second != lastRenderedSecond else { return }
+        lastRenderedSecond = second
 
-    private func diagnosticDetails() -> String {
-        let possible = pipController?.isPictureInPicturePossible ?? false
-        let item = player.currentItem
-        let itemState: String
-        switch item?.status {
-        case .readyToPlay: itemState = "视频正常"
-        case .failed: itemState = "视频出错"
-        case .unknown, .none: itemState = "视频未就绪"
-        @unknown default: itemState = "视频未知"
+        let layer = previewView.displayLayer
+        if layer.status == .failed {
+            layer.flush()
+            setupTimebase()
         }
-        let timeControl: String
-        switch player.timeControlStatus {
-        case .paused: timeControl = "paused"
-        case .waitingToPlayAtSpecifiedRate: timeControl = "waiting"
-        case .playing: timeControl = "playing"
-        @unknown default: timeControl = "unknown"
-        }
-        let reason = player.reasonForWaitingToPlay?.rawValue ?? "无"
-        func seconds(_ time: CMTime?) -> String {
-            guard let time, time.isNumeric else { return "未知" }
-            return String(format: "%.1f", CMTimeGetSeconds(time))
-        }
-        let layerFrame = playerView.playerLayer.frame
-        let videoSize = item?.presentationSize ?? .zero
-        var details = "v11 可打开=\(possible ? "是" : "否")，支持=\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")，层=\(Int(layerFrame.width))x\(Int(layerFrame.height))，视频=\(Int(videoSize.width))x\(Int(videoSize.height))，窗口=\(playerView.window == nil ? "无" : "有")，隐藏=\(playerView.isHidden || playerView.playerLayer.isHidden ? "是" : "否")，透明度=\(playerView.alpha)/\(playerView.playerLayer.opacity)，\(itemState)，画面=\(playerView.playerLayer.isReadyForDisplay ? "已显示" : "未显示")，播放速率=\(player.rate)，状态=\(timeControl)，等待原因=\(reason)，时长=\(seconds(item?.duration))秒，当前=\(seconds(item?.currentTime()))秒，可持续播放=\(item?.isPlaybackLikelyToKeepUp == true ? "是" : "否")，缓冲空=\(item?.isPlaybackBufferEmpty == true ? "是" : "否")"
-        if let error = player.error {
-            details += "，播放器错误：\(error.localizedDescription)"
-        }
-        if let error = item?.error {
-            details += "，视频错误：\(error.localizedDescription)"
-        }
-        if let lastWriterError {
-            details += "，生成错误：\(lastWriterError)"
-        }
-        return details
-    }
+        guard let image = renderFrame(at: now),
+              let pixelBuffer = makePixelBuffer(from: image)
+        else { return }
 
-    private func diagnosticMessage() -> String {
-        "悬浮窗没打开（" + diagnosticDetails() + "）。请重开 App 再试一次"
-    }
-
-    // MARK: - Video generation
-
-    private func generateVideo(image: UIImage, token: Int) {
-        writerQueue.async { [weak self] in
-            let result = Self.writeLoopingVideo(image: image)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                guard token == self.generation else {
-                    if case .success(let url) = result { try? FileManager.default.removeItem(at: url) }
-                    return
-                }
-                switch result {
-                case .failure(let error):
-                    self.lastWriterError = error.localizedDescription
-                    self.onStateChange?(false, "图片处理失败：\(error.localizedDescription)，请换一张图片再试")
-                case .success(let url):
-                    self.lastWriterError = nil
-                    self.installVideo(url: url, isBundled: false)
-                }
-            }
-        }
-    }
-
-    private func installVideo(url: URL, isBundled: Bool) {
-        let oldURL = currentVideoIsBundled ? nil : currentVideoURL
-        currentVideoURL = url
-        currentVideoIsBundled = isBundled
-        activateAudioSession()
-        let item = AVPlayerItem(url: url)
-        itemStatusObservation?.invalidate()
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if item.status == .readyToPlay {
-                    self.onItemReady?()
-                    self.playNow()
-                    if !self.pendingStart && !self.isActive {
-                        self.onStateChange?(false, "画面已就绪，点「开始悬浮窗」")
-                    }
-                    self.attemptStart()
-                } else if item.status == .failed {
-                    self.onStateChange?(false, "视频出错：\(item.error?.localizedDescription ?? "未知错误")，请换一张图片再试")
-                }
-            }
-        }
-        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                self.playNow()
-            }
-        }
-        item.preferredForwardBufferDuration = 1
-        player.replaceCurrentItem(with: item)
-        playNow()
-        if let oldURL, oldURL != url {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                try? FileManager.default.removeItem(at: oldURL)
-            }
-        }
-        attemptStart()
-    }
-
-    private enum WriterError: LocalizedError {
-        case message(String)
-        var errorDescription: String? {
-            switch self { case .message(let text): return text }
-        }
-    }
-
-    /// 6-second, 10 fps, video-only H.264 MP4. Every frame gets a fresh
-    /// buffer from the adaptor pool.
-    private static func writeLoopingVideo(image: UIImage) -> Result<URL, Error> {
-        guard let cgImage = image.cgImage else {
-            return .failure(WriterError.message("图片无法读取"))
-        }
-        // Fixed 16:9 canvas: PiP stays impossible when the player
-        // layer / video aspect ratio is wider than 16:9 (banner is
-        // 1600x560 = 2.86:1), so letterbox the image into 1280x720.
-        let width = 1280
-        let height = 720
-
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("floating-\(UUID().uuidString).mp4")
-        let writer: AVAssetWriter
-        do {
-            writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        } catch { return .failure(error) }
-
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 1_500_000,
-                AVVideoMaxKeyFrameIntervalKey: 1,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
-                AVVideoExpectedSourceFrameRateKey: 10
-            ]
-        ])
-        videoInput.expectsMediaDataInRealTime = false
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: videoInput,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferCGImageCompatibilityKey as String: true,
-                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-            ]
+        var formatDescription: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &formatDescription
         )
-        guard writer.canAdd(videoInput) else {
-            return .failure(WriterError.message("视频编码器不可用"))
-        }
-        writer.add(videoInput)
-        guard writer.startWriting() else {
-            return .failure(writer.error ?? WriterError.message("视频生成启动失败"))
-        }
-        writer.startSession(atSourceTime: .zero)
+        guard let formatDescription else { return }
 
-        let fps: Int32 = 10
-        let frameCount = 60  // 6 seconds
-        for frame in 0..<frameCount {
-            var waited = 0
-            while !videoInput.isReadyForMoreMediaData {
-                if writer.status == .failed || writer.status == .cancelled {
-                    return .failure(writer.error ?? WriterError.message("视频生成中断"))
-                }
-                Thread.sleep(forTimeInterval: 0.01)
-                waited += 1
-                if waited > 500 {  // 5 s: never hang forever
-                    writer.cancelWriting()
-                    return .failure(WriterError.message("视频生成超时"))
-                }
-            }
-            guard let pool = adaptor.pixelBufferPool else {
-                writer.cancelWriting()
-                return .failure(WriterError.message("视频缓冲池不可用"))
-            }
-            var pixelBuffer: CVPixelBuffer?
-            let status = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
-            guard status == kCVReturnSuccess, let pixelBuffer,
-                  draw(cgImage, into: pixelBuffer, width: width, height: height)
-            else {
-                writer.cancelWriting()
-                return .failure(WriterError.message("图片绘制失败"))
-            }
-            let pts = CMTime(value: CMTimeValue(frame), timescale: fps)
-            if !adaptor.append(pixelBuffer, withPresentationTime: pts) {
-                let error = writer.error
-                writer.cancelWriting()
-                return .failure(error ?? WriterError.message("视频帧写入失败"))
-            }
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 1),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: formatDescription,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sampleBuffer else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
         }
-        videoInput.markAsFinished()
-
-        let semaphore = DispatchSemaphore(value: 0)
-        writer.finishWriting { semaphore.signal() }
-        if semaphore.wait(timeout: .now() + 15) == .timedOut {
-            writer.cancelWriting()
-            return .failure(WriterError.message("视频收尾超时"))
-        }
-        guard writer.status == .completed else {
-            try? FileManager.default.removeItem(at: url)
-            return .failure(writer.error ?? WriterError.message("视频生成失败"))
-        }
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        guard size > 0 else {
-            try? FileManager.default.removeItem(at: url)
-            return .failure(WriterError.message("生成的视频是空文件"))
-        }
-        return .success(url)
+        layer.enqueue(sampleBuffer)
     }
 
-    private static func draw(_ cgImage: CGImage, into pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> Bool {
+    /// 1280x720 white canvas: banner on top, big Beijing time below.
+    private func renderFrame(at date: Date) -> UIImage? {
+        let size = Self.canvasSize
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+
+            if let bannerImage {
+                let box = CGRect(x: 40, y: 30, width: size.width - 80, height: 400)
+                let scale = min(box.width / bannerImage.size.width,
+                                box.height / bannerImage.size.height)
+                let w = bannerImage.size.width * scale
+                let h = bannerImage.size.height * scale
+                bannerImage.draw(in: CGRect(
+                    x: (size.width - w) / 2, y: box.minY + (box.height - h) / 2,
+                    width: w, height: h))
+            }
+
+            let timeText = timeFormatter.string(from: date)
+            let timeAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 130, weight: .bold),
+                .foregroundColor: UIColor.black
+            ]
+            let timeSize = (timeText as NSString).size(withAttributes: timeAttrs)
+            (timeText as NSString).draw(
+                at: CGPoint(x: (size.width - timeSize.width) / 2, y: 450),
+                withAttributes: timeAttrs)
+
+            let weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+            let weekday = weekdays[calendar.component(.weekday, from: date) - 1]
+            let dateText = "北京时间 \(dateFormatter.string(from: date)) \(weekday)"
+            let dateAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 46, weight: .medium),
+                .foregroundColor: UIColor.darkGray
+            ]
+            let dateSize = (dateText as NSString).size(withAttributes: dateAttrs)
+            (dateText as NSString).draw(
+                at: CGPoint(x: (size.width - dateSize.width) / 2, y: 610),
+                withAttributes: dateAttrs)
+        }
+    }
+
+    private func makePixelBuffer(from image: UIImage) -> CVPixelBuffer? {
+        guard let cgImage = image.cgImage else { return nil }
+        let width = Int(Self.canvasSize.width)
+        let height = Int(Self.canvasSize.height)
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        guard CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer
+        ) == kCVReturnSuccess, let pixelBuffer else { return nil }
+
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
         guard let context = CGContext(
             data: CVPixelBufferGetBaseAddress(pixelBuffer),
-            width: width,
-            height: height,
+            width: width, height: height,
             bitsPerComponent: 8,
             bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                 | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return false }
-        context.setFillColor(UIColor.black.cgColor)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: 1, y: -1)
-        let scale = min(CGFloat(width) / CGFloat(cgImage.width),
-                        CGFloat(height) / CGFloat(cgImage.height))
-        let drawWidth = CGFloat(cgImage.width) * scale
-        let drawHeight = CGFloat(cgImage.height) * scale
-        context.draw(cgImage, in: CGRect(
-            x: (CGFloat(width) - drawWidth) / 2,
-            y: (CGFloat(height) - drawHeight) / 2,
-            width: drawWidth, height: drawHeight))
-        return true
+        ) else { return nil }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return pixelBuffer
+    }
+
+    // MARK: - Silent audio keepalive
+
+    private func activateAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+    }
+
+    private func startSilentAudio() {
+        if let silentPlayer, silentPlayer.isPlaying { return }
+        // 1 second of 8 kHz 16-bit mono silence as an in-memory WAV.
+        var data = Data()
+        let sampleRate: UInt32 = 8000
+        let byteCount: UInt32 = sampleRate * 2
+        func append32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
+        func append16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
+        data.append("RIFF".data(using: .ascii)!); append32(36 + byteCount)
+        data.append("WAVEfmt ".data(using: .ascii)!); append32(16); append16(1); append16(1)
+        append32(sampleRate); append32(sampleRate * 2); append16(2); append16(16)
+        data.append("data".data(using: .ascii)!); append32(byteCount)
+        data.append(Data(count: Int(byteCount)))
+        silentPlayer = try? AVAudioPlayer(data: data)
+        silentPlayer?.numberOfLoops = -1
+        silentPlayer?.volume = 0.01
+        silentPlayer?.play()
     }
 }
+
+// MARK: - AVPictureInPictureControllerDelegate
 
 extension PiPManager: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        isPiPActive = true
         pendingStart = false
-        stopRetryTimer()
-        onStateChange?(true, "悬浮窗已打开，去快手开直播吧")
+        onStateChange?(true, "悬浮窗已打开，时间每秒更新。去快手开直播吧")
     }
 
     func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        isPiPActive = false
         pendingStart = false
-        stopRetryTimer()
         onStateChange?(false, "悬浮窗打开失败：\(error.localizedDescription)，再点一次开始试试")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
+        isPiPActive = false
         pendingStart = false
-        stopRetryTimer()
         onStateChange?(false, "悬浮窗已关闭")
-        playNow()
     }
 
     func pictureInPictureController(
@@ -563,52 +373,27 @@ extension PiPManager: AVPictureInPictureControllerDelegate {
     }
 }
 
-// MARK: - AVPlayerViewControllerDelegate (v10 system player PiP)
+// MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
 
-extension PiPManager: AVPlayerViewControllerDelegate {
-    func playerViewControllerWillStartPictureInPicture(
-        _ playerViewController: AVPlayerViewController
-    ) {
-        isPiPActive = true
-        onStateChange?(true, "悬浮窗已打开，去快手开直播吧")
+extension PiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
+    func pictureInPictureControllerTimeRangeForPlayback(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> CMTimeRange {
+        // Live stream: no seekable range.
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
     }
 
-    func playerViewControllerDidStartPictureInPicture(
-        _ playerViewController: AVPlayerViewController
-    ) {
-        isPiPActive = true
-        onStateChange?(true, "悬浮窗已打开，去快手开直播吧")
-    }
+    func pictureInPictureControllerIsPlaybackPaused(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> Bool { false }
 
-    func playerViewController(
-        _ playerViewController: AVPlayerViewController,
-        failedToStartPictureInPictureWithError error: Error
-    ) {
-        isPiPActive = false
-        onStateChange?(false, "悬浮窗打开失败：\(error.localizedDescription)，再点一次开始试试")
-    }
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        didTransitionToRenderSize newRenderSize: CMVideoDimensions
+    ) {}
 
-    func playerViewControllerWillStopPictureInPicture(
-        _ playerViewController: AVPlayerViewController
-    ) {
-        // Keep isPiPActive until didStop so UI state stays consistent.
-    }
-
-    func playerViewControllerDidStopPictureInPicture(
-        _ playerViewController: AVPlayerViewController
-    ) {
-        isPiPActive = false
-        presentedPlayerViewController = nil
-        restorePreviewPlayer()
-        onStateChange?(false, "悬浮窗已关闭")
-        playNow()
-    }
-
-    func playerViewController(
-        _ playerViewController: AVPlayerViewController,
-        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
-            completionHandler: @escaping (Bool) -> Void
-    ) {
-        completionHandler(true)
-    }
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        setPlaying playing: Bool
+    ) {}
 }
