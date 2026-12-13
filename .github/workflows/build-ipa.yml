@@ -26,7 +26,15 @@ jobs:
           xcodebuild -version
 
       - name: Install XcodeGen and ldid
-        run: brew install xcodegen ldid
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp
+          sudo cp -R /tmp/xcodegen/bin/xcodegen /usr/local/bin/
+          sudo mkdir -p /usr/local/share/xcodegen
+          sudo cp -R /tmp/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/ || true
+          curl -fsSL -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+          chmod +x /usr/local/bin/ldid
+          xcodegen --version; ldid 2>&1 | head -1 || true
 
       - name: Generate project
         run: xcodegen generate
