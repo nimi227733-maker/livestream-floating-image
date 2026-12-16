@@ -10,7 +10,7 @@ final class ViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "直播悬浮图 v13"
+        title = "直播悬浮图 v14"
         view.backgroundColor = .systemBackground
         buildUI()
         pipManager.onStateChange = { [weak self] isActive, message in
@@ -23,7 +23,7 @@ final class ViewController: UIViewController {
         diagLabel.font = .systemFont(ofSize: 12)
         diagLabel.textColor = .tertiaryLabel
         diagLabel.numberOfLines = 0
-        statusLabel.text = "画面已就绪，上面是全皮肤 石头.bond，下面是北京时间，每秒更新。点「开始悬浮窗」"
+        statusLabel.text = "画面已就绪，上面是全皮肤免root 石头.bond，下面是北京时间，每秒更新。点「开始悬浮窗」"
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -33,7 +33,7 @@ final class ViewController: UIViewController {
 
     private func buildUI() {
         let titleLabel = UILabel()
-        titleLabel.text = "直播悬浮图 v13"
+        titleLabel.text = "直播悬浮图 v14"
         titleLabel.font = .systemFont(ofSize: 28, weight: .bold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(titleLabel)
@@ -78,7 +78,7 @@ final class ViewController: UIViewController {
 
         let helpLabel = UILabel()
         helpLabel.text = """
-        用法：点「开始悬浮窗」→ 切到快手开直播，悬浮窗会显示全皮肤 石头.bond 和北京时间，秒数每秒跳。可以拖动位置，双指捏合放大缩小。
+        用法：点「开始悬浮窗」→ 切到快手开直播，悬浮窗会显示全皮肤免root 石头.bond 和北京时间，秒数每秒跳。可以拖动位置，双指捏合放大缩小。
         """
         helpLabel.font = .systemFont(ofSize: 14)
         helpLabel.textColor = .secondaryLabel

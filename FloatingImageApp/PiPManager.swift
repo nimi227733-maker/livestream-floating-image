@@ -21,7 +21,7 @@ final class SampleBufferView: UIView {
     }
 }
 
-/// v13: live Beijing clock in the floating window.
+/// v14: live Beijing clock in the floating window.
 /// A bundled MP4 (v11) cannot show the current time, so frames are
 /// rendered on the fly (banner + HH:mm:ss, Asia/Shanghai) and fed to
 /// an AVSampleBufferDisplayLayer at 1 fps. PiP uses the iOS 15
@@ -260,7 +260,7 @@ final class PiPManager: NSObject {
         if enqueuedCount % 4 == 0 {
             let st = layer.status == .rendering ? "rendering"
                 : layer.status == .failed ? "failed:\(layer.error?.localizedDescription ?? "?")" : "unknown"
-            onDiagnostics?("诊断 v13：已喂帧 \(enqueuedCount)，层状态 \(st)，可打开=\(pipController?.isPictureInPicturePossible == true ? "是" : "否")")
+            onDiagnostics?("诊断 v14：已喂帧 \(enqueuedCount)，层状态 \(st)，可打开=\(pipController?.isPictureInPicturePossible == true ? "是" : "否")")
         }
     }
 
